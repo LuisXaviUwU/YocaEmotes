@@ -1,0 +1,113 @@
+import 'dotenv/config';
+import http from 'node:http';
+import {
+  ActivityType,
+  Client,
+  Events,
+  GatewayIntentBits,
+  MessageFlags,
+  Partials,
+} from 'discord.js';
+import { initDatabase, pruneOldWebhookMessages } from './db.js';
+import { handleAutocomplete, handleCommand } from './commands/index.js';
+import { handleMessageCreate } from './handlers/messageHandler.js';
+import { handleReactionAdd } from './handlers/reactionHandler.js';
+import { syncApplicationEmojis } from './services/emojiSync.js';
+
+const token = process.env.DISCORD_TOKEN;
+if (!token) {
+  console.error('Error: Falta DISCORD_TOKEN en tu archivo .env');
+  process.exit(1);
+}
+
+// Servidor HTTP ligero para Render (auto-ping / healthcheck)
+const port = process.env.PORT;
+if (port) {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health' || req.url === '/') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, bot: 'YocaEmotes', author: 'CapiLuisXaviHDX' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.listen(port, () => {
+    console.log(`[YocaEmotes] Servidor HTTP escuchando en puerto ${port} (Render ready)`);
+  });
+}
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMessageReactions,
+  ],
+  partials: [Partials.Message, Partials.Reaction, Partials.Channel],
+});
+
+client.once(Events.ClientReady, async (readyClient) => {
+  console.log(`========================================`);
+  console.log(`  YocaEmotes conectado como ${readyClient.user.tag}`);
+  console.log(`  Creado por: CapiLuisXaviHDX`);
+  console.log(`  Comunidad:  yocapi_pr`);
+  console.log(`========================================`);
+
+  readyClient.user.setActivity('yocapi_pr | :emotes:', { type: ActivityType.Watching });
+
+  try {
+    await syncApplicationEmojis(readyClient);
+  } catch (err) {
+    console.error('[YocaEmotes] Error al sincronizar Application Emojis:', err);
+  }
+
+  pruneOldWebhookMessages();
+  setInterval(() => pruneOldWebhookMessages(), 24 * 60 * 60 * 1000).unref();
+});
+
+client.on(Events.MessageCreate, async (message) => {
+  try {
+    await handleMessageCreate(message);
+  } catch (err) {
+    console.error('[YocaEmotes] Error en MessageCreate:', err);
+  }
+});
+
+client.on(Events.MessageReactionAdd, async (reaction, user) => {
+  try {
+    await handleReactionAdd(reaction, user);
+  } catch (err) {
+    console.error('[YocaEmotes] Error en MessageReactionAdd:', err);
+  }
+});
+
+client.on(Events.InteractionCreate, async (interaction) => {
+  try {
+    if (interaction.isAutocomplete()) {
+      await handleAutocomplete(interaction);
+      return;
+    }
+
+    if (interaction.isChatInputCommand()) {
+      await handleCommand(interaction);
+    }
+  } catch (err) {
+    console.error('[YocaEmotes] Error en InteractionCreate:', err);
+    if (interaction.isRepliable()) {
+      const payload = {
+        content: 'Ocurrió un error al ejecutar el comando.',
+        flags: MessageFlags.Ephemeral,
+      };
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply(payload).catch(() => {});
+      } else {
+        await interaction.reply(payload).catch(() => {});
+      }
+    }
+  }
+});
+
+await initDatabase();
+client.login(token);
