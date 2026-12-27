@@ -1,0 +1,22 @@
+{
+  "name": "yocaemotes",
+  "version": "1.0.0",
+  "description": "YocaEmotes - Bot de Discord estilo NQN para vincular emojis personalizados sin ocupar slots del servidor. Creado por CapiLuisXaviHDX para yocapi_pr.",
+  "main": "src/index.js",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "deploy-commands": "node src/deploy-commands.js",
+    "check": "node --check src/index.js"
+  },
+  "author": "CapiLuisXaviHDX",
+  "license": "MIT",
+  "dependencies": {
+    "discord.js": "^14.18.0",
+    "dotenv": "^16.4.7",
+    "firebase-admin": "^13.2.0"
+  }
+}
