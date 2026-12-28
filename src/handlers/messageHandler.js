@@ -13,10 +13,10 @@ import { logAuditEvent } from '../services/auditLogger.js';
 import { sendViaChannelWebhook } from '../services/webhookSender.js';
 
 const SEGMENT_REGEX = /(```[\s\S]*?```|`[^`]*`|<a?:[a-zA-Z0-9_]+:\d+>|https?:\/\/\S+)/g;
-const EXACT_ALIAS_REGEX = /:([\p{L}\p{N}_]{2,32}):/gu;
+const EXACT_ALIAS_REGEX = /:{1,2}([\p{L}\p{N}_]{2,32}):{1,2}/gu;
 const SPACED_ALIAS_REGEX = /(^|\s):(?:\s+([\p{L}\p{N}_]{2,32})\s*:|([\p{L}\p{N}_]{2,32})\s+:)/gu;
-const OPEN_ALIAS_REGEX = /(^|\s):([\p{L}\p{N}_]{2,32})(?=$|[\s.,!?)\]])/gu;
-const STICKER_REGEX = /\[([a-zA-Z0-9_]{2,32})\]/g;
+const OPEN_ALIAS_REGEX = /(^|\s):\s*([\p{L}\p{N}_]{2,32})(?=$|[\s.,!?)\]])/gu;
+const STICKER_REGEX = /\[\s*([\p{L}\p{N}_]{2,32})\s*\]/gu;
 const MSG_LINK_REGEX = /https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)/g;
 
 function stripAccents(str) {
@@ -96,7 +96,7 @@ function extractStickerTokens(content, maxStickers = 4) {
       if (index % 2 === 1) return segment;
       return segment.replace(STICKER_REGEX, (fullMatch, name) => {
         if (matchedStickers.length >= maxStickers) return fullMatch;
-        const found = getSticker(name);
+        const found = getSticker(name) ?? getSticker(stripAccents(name));
         if (!found) return fullMatch;
         matchedStickers.push(found);
         return '';
