@@ -36,6 +36,17 @@ if (port) {
   server.listen(port, () => {
     console.log(`[YocaEmotes] Servidor HTTP escuchando en puerto ${port} (Render ready)`);
   });
+
+  // Auto-ping interno cada 10 minutos usando la URL pública de Render (si existe)
+  const externalUrl = process.env.RENDER_EXTERNAL_URL?.trim();
+  if (externalUrl) {
+    const pingUrl = `${externalUrl.replace(/\/$/, '')}/health`;
+    setInterval(() => {
+      fetch(pingUrl)
+        .then((res) => console.log(`[YocaEmotes] Auto-ping -> ${res.status}`))
+        .catch((err) => console.warn('[YocaEmotes] Error en auto-ping:', err.message));
+    }, 10 * 60 * 1000).unref();
+  }
 }
 
 const client = new Client({
