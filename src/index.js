@@ -9,7 +9,7 @@ import {
   Partials,
 } from 'discord.js';
 import { initDatabase, pruneOldWebhookMessages } from './db.js';
-import { handleAutocomplete, handleCommand } from './commands/index.js';
+import { commandDefinitions, handleAutocomplete, handleCommand } from './commands/index.js';
 import { handleMessageCreate } from './handlers/messageHandler.js';
 import { handleReactionAdd } from './handlers/reactionHandler.js';
 import { syncApplicationEmojis } from './services/emojiSync.js';
@@ -61,6 +61,22 @@ client.once(Events.ClientReady, async (readyClient) => {
     await syncApplicationEmojis(readyClient);
   } catch (err) {
     console.error('[YocaEmotes] Error al sincronizar Application Emojis:', err);
+  }
+
+  try {
+    const devGuildId = process.env.DEV_GUILD_ID?.trim();
+    if (devGuildId) {
+      const guild = await readyClient.guilds.fetch(devGuildId).catch(() => null);
+      if (guild) {
+        await guild.commands.set(commandDefinitions);
+        console.log(`[YocaEmotes] Comandos slash registrados en el servidor ${devGuildId}.`);
+      }
+    } else {
+      await readyClient.application.commands.set(commandDefinitions);
+      console.log('[YocaEmotes] Comandos slash globales registrados automáticamente.');
+    }
+  } catch (err) {
+    console.error('[YocaEmotes] Error al registrar comandos slash:', err);
   }
 
   pruneOldWebhookMessages();
