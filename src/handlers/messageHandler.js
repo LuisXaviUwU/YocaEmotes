@@ -1,4 +1,4 @@
-import { PermissionFlagsBits } from 'discord.js';
+import { EmbedBuilder, PermissionFlagsBits } from 'discord.js';
 import {
   formatEmojiTag,
   getAvailableEmotesForGuild,
@@ -39,12 +39,13 @@ function replaceEmoteAliases(content, availableEmotes) {
 }
 
 /**
- * Builds a short quote header when the original message was replying to another message.
+ * Builds a compact embed quote when the original message was replying to another message.
+ * Keeping the quote in an embed preserves jumbo-sized emojis in message content.
  * @param {import('discord.js').Message} message
- * @returns {Promise<string>}
+ * @returns {Promise<EmbedBuilder | null>}
  */
-async function buildReplyHeader(message) {
-  if (!message.reference?.messageId) return '';
+async function buildReplyEmbed(message) {
+  if (!message.reference?.messageId) return null;
   try {
     const target = await message.fetchReference();
     const webhookRecord = getWebhookMessage(target.id);
@@ -58,9 +59,11 @@ async function buildReplyHeader(message) {
       .slice(0, 70);
 
     const snippet = preview ? `: "${preview}${target.content.length > 70 ? '…' : ''}"` : '';
-    return `> ↪️ Respondiendo a ${authorLabel}${snippet}\n`;
+    return new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setDescription(`↪️ Respondiendo a ${authorLabel}${snippet} • [Ver mensaje](${target.url})`);
   } catch {
-    return '';
+    return null;
   }
 }
 
@@ -114,7 +117,7 @@ export async function handleMessageCreate(message) {
   const perms = botMember?.permissionsIn(message.channel);
   if (!perms?.has(PermissionFlagsBits.ManageWebhooks)) return;
 
-  const replyHeader = await buildReplyHeader(message);
+  const replyEmbed = await buildReplyEmbed(message);
 
   // Protect Render's 5 GB outbound bandwidth: only re-upload small images (<= 2 MB); link larger files
   const files = [];
@@ -127,7 +130,7 @@ export async function handleMessageCreate(message) {
     }
   }
 
-  let finalContent = `${replyHeader}${text}${extraLinks.length ? `\n${extraLinks.join('\n')}` : ''}`.trim();
+  let finalContent = `${text}${extraLinks.length ? `\n${extraLinks.join('\n')}` : ''}`.trim();
 
   if (finalContent.length > 2000) {
     finalContent = finalContent.slice(0, 1997) + '...';
@@ -135,6 +138,7 @@ export async function handleMessageCreate(message) {
 
   const sent = await sendViaChannelWebhook(message.channel, {
     content: finalContent,
+    embeds: replyEmbed ? [replyEmbed] : undefined,
     username: message.member?.displayName ?? message.author.username,
     avatarURL: message.member?.displayAvatarURL({ size: 256 }) ?? message.author.displayAvatarURL({ size: 256 }),
     files: files.length > 0 ? files : undefined,
