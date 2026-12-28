@@ -16,7 +16,7 @@ import {
   handleContextMenu,
   handleModalSubmit,
 } from './commands/index.js';
-import { handleMessageCreate } from './handlers/messageHandler.js';
+import { handleMessageCreate, handleMessageUpdate } from './handlers/messageHandler.js';
 import { handleReactionAdd } from './handlers/reactionHandler.js';
 import {
   syncAllSharedGuildEmojis,
@@ -121,6 +121,14 @@ client.on(Events.MessageCreate, async (message) => {
   }
 });
 
+client.on(Events.MessageUpdate, async (oldMessage, newMessage) => {
+  try {
+    await handleMessageUpdate(oldMessage, newMessage);
+  } catch (err) {
+    console.error('[YocaEmotes] Error en MessageUpdate:', err);
+  }
+});
+
 client.on(Events.MessageReactionAdd, async (reaction, user) => {
   try {
     await handleReactionAdd(reaction, user);
@@ -157,9 +165,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         flags: MessageFlags.Ephemeral,
       };
       if (interaction.deferred || interaction.replied) {
-        await interaction.editReply(payload).catch(() => {});
+        await interaction.editReply(payload).catch(() => { });
       } else {
-        await interaction.reply(payload).catch(() => {});
+        await interaction.reply(payload).catch(() => { });
       }
     }
   }

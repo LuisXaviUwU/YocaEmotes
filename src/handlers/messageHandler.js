@@ -12,31 +12,72 @@ import {
 import { logAuditEvent } from '../services/auditLogger.js';
 import { sendViaChannelWebhook } from '../services/webhookSender.js';
 
-const SEGMENT_REGEX = /(```[\s\S]*?```|`[^`]*`|<a?:[a-zA-Z0-9_]+:\d+>)/g;
-const ALIAS_REGEX = /:([a-zA-Z0-9_]{2,32}):/g;
+const SEGMENT_REGEX = /(```[\s\S]*?```|`[^`]*`|<a?:[a-zA-Z0-9_]+:\d+>|https?:\/\/\S+)/g;
+const EXACT_ALIAS_REGEX = /:([\p{L}\p{N}_]{2,32}):/gu;
+const SPACED_ALIAS_REGEX = /(^|\s):(?:\s+([\p{L}\p{N}_]{2,32})\s*:|([\p{L}\p{N}_]{2,32})\s+:)/gu;
+const OPEN_ALIAS_REGEX = /(^|\s):([\p{L}\p{N}_]{2,32})(?=$|[\s.,!?)\]])/gu;
 const STICKER_REGEX = /\[([a-zA-Z0-9_]{2,32})\]/g;
 const MSG_LINK_REGEX = /https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)/g;
 
+function stripAccents(str) {
+  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+function buildNormalizedIndex(availableEmotes) {
+  const index = new Map();
+  for (const [alias, emote] of availableEmotes.entries()) {
+    const normalized = stripAccents(alias.toLowerCase());
+    if (!index.has(normalized)) {
+      index.set(normalized, emote);
+    }
+  }
+  return index;
+}
+
+function findEmote(rawAlias, availableEmotes, normalizedIndex) {
+  const lower = rawAlias.toLowerCase();
+  return availableEmotes.get(lower) ?? normalizedIndex.get(stripAccents(lower)) ?? null;
+}
+
 /**
- * Replaces :alias: tokens in plain-text segments while preserving code blocks and existing Discord emojis.
+ * Replaces :alias:, : alias:, :alías:, and :alias (without closing colon) in plain-text segments
+ * while preserving code blocks, URLs, and existing Discord emojis.
  * @param {string} content
  * @param {Map<string, any>} availableEmotes
  * @returns {{ text: string, replaced: boolean }}
  */
 export function replaceEmoteAliases(content, availableEmotes) {
   let replaced = false;
+  const normalizedIndex = buildNormalizedIndex(availableEmotes);
   const segments = content.split(SEGMENT_REGEX);
 
   const rebuilt = segments
     .map((segment, index) => {
       if (index % 2 === 1) return segment;
 
-      return segment.replace(ALIAS_REGEX, (fullMatch, alias) => {
-        const emote = availableEmotes.get(alias.toLowerCase());
+      let out = segment.replace(EXACT_ALIAS_REGEX, (fullMatch, alias) => {
+        const emote = findEmote(alias, availableEmotes, normalizedIndex);
         if (!emote) return fullMatch;
         replaced = true;
         return formatEmojiTag(emote);
       });
+
+      out = out.replace(SPACED_ALIAS_REGEX, (fullMatch, lead, a1, a2) => {
+        const alias = a1 ?? a2;
+        const emote = findEmote(alias, availableEmotes, normalizedIndex);
+        if (!emote) return fullMatch;
+        replaced = true;
+        return `${lead}${formatEmojiTag(emote)}`;
+      });
+
+      out = out.replace(OPEN_ALIAS_REGEX, (fullMatch, lead, alias) => {
+        const emote = findEmote(alias, availableEmotes, normalizedIndex);
+        if (!emote) return fullMatch;
+        replaced = true;
+        return `${lead}${formatEmojiTag(emote)}`;
+      });
+
+      return out;
     })
     .join('');
 
@@ -44,20 +85,20 @@ export function replaceEmoteAliases(content, availableEmotes) {
 }
 
 /**
- * Extracts up to 1 [sticker_name] token from plain-text segments and returns cleaned text + sticker record.
+ * Extracts up to 4 [sticker_name] tokens from plain-text segments and returns cleaned text + sticker records.
  */
-function extractStickerToken(content) {
-  let matchedSticker = null;
+function extractStickerTokens(content, maxStickers = 4) {
+  const matchedStickers = [];
   const segments = content.split(SEGMENT_REGEX);
 
   const cleaned = segments
     .map((segment, index) => {
       if (index % 2 === 1) return segment;
       return segment.replace(STICKER_REGEX, (fullMatch, name) => {
-        if (matchedSticker) return fullMatch;
+        if (matchedStickers.length >= maxStickers) return fullMatch;
         const found = getSticker(name);
         if (!found) return fullMatch;
-        matchedSticker = found;
+        matchedStickers.push(found);
         return '';
       });
     })
@@ -65,7 +106,7 @@ function extractStickerToken(content) {
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  return { text: cleaned, sticker: matchedSticker };
+  return { text: cleaned, stickers: matchedStickers };
 }
 
 /**
@@ -188,15 +229,13 @@ async function maybeNotifyRepliedAuthor(message) {
   }
 }
 
-/**
- * Handles incoming messages: replaces :emote: aliases, [sticker], and cross-channel message links.
- * @param {import('discord.js').Message} message
- */
-export async function handleMessageCreate(message) {
-  if (!message.guild || message.author.bot || message.webhookId) return;
+async function processMessageForReplacement(message, { isEdit = false } = {}) {
+  if (!message.guild || message.author?.bot || message.webhookId) return;
   if (!message.content) return;
 
-  await maybeNotifyRepliedAuthor(message);
+  if (!isEdit) {
+    await maybeNotifyRepliedAuthor(message);
+  }
 
   if (isChannelOrMemberBlocked(message.guild.id, message.channel.id, message.member)) {
     return;
@@ -210,16 +249,16 @@ export async function handleMessageCreate(message) {
     ? replaceEmoteAliases(message.content, availableEmotes)
     : { text: message.content, replaced: false };
 
-  const { text: textAfterSticker, sticker } = textWithEmotes.includes('[')
-    ? extractStickerToken(textWithEmotes)
-    : { text: textWithEmotes, sticker: null };
+  const { text: textAfterSticker, stickers } = textWithEmotes.includes('[')
+    ? extractStickerTokens(textWithEmotes, 4)
+    : { text: textWithEmotes, stickers: [] };
 
-  const linkEmbeds = message.content.includes('discord')
+  const linkEmbeds = !isEdit && message.content.includes('discord')
     ? await buildMessageLinkEmbeds(message)
     : [];
 
   // Case 1: Only Discord message link(s), no emote/sticker replacement needed
-  if (!emoteReplaced && !sticker) {
+  if (!emoteReplaced && stickers.length === 0) {
     if (linkEmbeds.length > 0) {
       await message.reply({ embeds: linkEmbeds, allowedMentions: { repliedUser: false } }).catch(() => {});
     }
@@ -235,7 +274,8 @@ export async function handleMessageCreate(message) {
   const replyEmbed = await buildReplyEmbed(message);
   if (replyEmbed) embeds.push(replyEmbed);
 
-  if (sticker) {
+  for (const sticker of stickers) {
+    if (embeds.length >= 10) break;
     const stickerUrl = await resolveStickerUrl(message.client, sticker);
     embeds.push(new EmbedBuilder().setColor(0x2b2d31).setImage(stickerUrl));
   }
@@ -284,11 +324,36 @@ export async function handleMessageCreate(message) {
     action: 'send',
     authorId: message.author.id,
     channelId: message.channel.id,
-    content: finalContent || `[Sticker: ${sticker?.name}]`,
+    content: finalContent || stickers.map((s) => `[${s.name}]`).join(' '),
     messageUrl: `https://discord.com/channels/${message.guild.id}/${message.channel.id}/${sent.id}`,
   });
 
   if (perms.has(PermissionFlagsBits.ManageMessages) && message.deletable) {
     await message.delete().catch(() => {});
   }
+}
+
+/**
+ * Handles incoming messages: replaces :emote: aliases, [sticker], and cross-channel message links.
+ * @param {import('discord.js').Message} message
+ */
+export async function handleMessageCreate(message) {
+  await processMessageForReplacement(message, { isEdit: false });
+}
+
+/**
+ * Handles edited messages: if a user edits a message to add :emote: or [sticker], replaces it via webhook.
+ * @param {import('discord.js').Message | import('discord.js').PartialMessage} oldMessage
+ * @param {import('discord.js').Message | import('discord.js').PartialMessage} newMessage
+ */
+export async function handleMessageUpdate(oldMessage, newMessage) {
+  if (newMessage.partial) {
+    try {
+      await newMessage.fetch();
+    } catch {
+      return;
+    }
+  }
+  if (!oldMessage.partial && oldMessage.content === newMessage.content) return;
+  await processMessageForReplacement(newMessage, { isEdit: true });
 }
