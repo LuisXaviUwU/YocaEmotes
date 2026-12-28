@@ -1,5 +1,6 @@
 import { PermissionFlagsBits } from 'discord.js';
 import { deleteWebhookMessageRecord, getWebhookMessage } from '../db.js';
+import { logAuditEvent } from '../services/auditLogger.js';
 import { getOrCreateChannelWebhook } from '../services/webhookSender.js';
 
 /**
@@ -56,8 +57,14 @@ export async function handleReactionAdd(reaction, user) {
         await message.delete();
       }
       deleteWebhookMessageRecord(message.id);
+      logAuditEvent(message.guild, {
+        action: 'delete',
+        authorId: record.author_id,
+        actorId: user.id,
+        channelId: message.channel.id,
+        content: message.content,
+      });
     } catch {
-      // Fallback to normal delete if webhook delete fails
       await message.delete().catch(() => {});
       deleteWebhookMessageRecord(message.id);
     }

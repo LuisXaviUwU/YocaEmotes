@@ -8,11 +8,21 @@ import {
   MessageFlags,
   Partials,
 } from 'discord.js';
-import { initDatabase, pruneOldWebhookMessages } from './db.js';
-import { commandDefinitions, handleAutocomplete, handleCommand } from './commands/index.js';
+import { initDatabase, pruneOldWebhookMessages, removeSharedGuild } from './db.js';
+import {
+  commandDefinitions,
+  handleAutocomplete,
+  handleCommand,
+  handleContextMenu,
+  handleModalSubmit,
+} from './commands/index.js';
 import { handleMessageCreate } from './handlers/messageHandler.js';
 import { handleReactionAdd } from './handlers/reactionHandler.js';
-import { syncApplicationEmojis } from './services/emojiSync.js';
+import {
+  syncAllSharedGuildEmojis,
+  syncApplicationEmojis,
+  syncGuildEmojis,
+} from './services/emojiSync.js';
 
 const token = process.env.DISCORD_TOKEN;
 if (!token) {
@@ -55,6 +65,7 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.GuildEmojisAndStickers,
   ],
   partials: [Partials.Message, Partials.Reaction, Partials.Channel],
 });
@@ -70,8 +81,9 @@ client.once(Events.ClientReady, async (readyClient) => {
 
   try {
     await syncApplicationEmojis(readyClient);
+    syncAllSharedGuildEmojis(readyClient);
   } catch (err) {
-    console.error('[YocaEmotes] Error al sincronizar Application Emojis:', err);
+    console.error('[YocaEmotes] Error al sincronizar emojis:', err);
   }
 
   try {
@@ -93,6 +105,13 @@ client.once(Events.ClientReady, async (readyClient) => {
   pruneOldWebhookMessages();
   setInterval(() => pruneOldWebhookMessages(), 24 * 60 * 60 * 1000).unref();
 });
+
+// Live sync of shared server emojis
+client.on(Events.GuildCreate, (guild) => syncGuildEmojis(guild));
+client.on(Events.GuildDelete, (guild) => removeSharedGuild(guild.id));
+client.on(Events.GuildEmojiCreate, (emoji) => syncGuildEmojis(emoji.guild));
+client.on(Events.GuildEmojiDelete, (emoji) => syncGuildEmojis(emoji.guild));
+client.on(Events.GuildEmojiUpdate, (_old, emoji) => syncGuildEmojis(emoji.guild));
 
 client.on(Events.MessageCreate, async (message) => {
   try {
@@ -119,12 +138,22 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (interaction.isChatInputCommand()) {
       await handleCommand(interaction);
+      return;
+    }
+
+    if (interaction.isMessageContextMenuCommand()) {
+      await handleContextMenu(interaction);
+      return;
+    }
+
+    if (interaction.isModalSubmit()) {
+      await handleModalSubmit(interaction);
     }
   } catch (err) {
     console.error('[YocaEmotes] Error en InteractionCreate:', err);
     if (interaction.isRepliable()) {
       const payload = {
-        content: 'Ocurrió un error al ejecutar el comando.',
+        content: 'Ocurrió un error al ejecutar la acción.',
         flags: MessageFlags.Ephemeral,
       };
       if (interaction.deferred || interaction.replied) {
