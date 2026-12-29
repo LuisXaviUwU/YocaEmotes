@@ -11,6 +11,8 @@ const userAliasesCache = new Map(); // user_id -> Map<lowerAlias, emoji_id>
 const stickersCache = new Map(); // lowerName -> { name, url, source_channel_id, source_message_id, uploaded_by, guild_id, created_at }
 const webhooksCache = new Map(); // channel_id -> { webhook_id, webhook_token }
 const webhookMessagesCache = new Map(); // message_id -> { message_id, author_id, channel_id, guild_id, created_at }
+const dirtyEmoteUsage = new Set();
+const dirtyStickerUsage = new Set();
 
 const MAX_WEBHOOK_MSG_CACHE = 5000;
 
@@ -48,6 +50,7 @@ function ensureGuildEntry(guildId) {
       notify_replies: 1,
       use_global_emotes: 1,
       log_channel_id: null,
+      sticker_channel_id: null,
       ignored_channels: new Set(),
       blocked_roles: new Set(),
       packs: new Set(),
@@ -73,6 +76,7 @@ function persistGuild(guildId) {
       notify_replies: Boolean(entry.notify_replies),
       use_global_emotes: Boolean(entry.use_global_emotes),
       log_channel_id: entry.log_channel_id ?? null,
+      sticker_channel_id: entry.sticker_channel_id ?? null,
       ignored_channels: Array.from(entry.ignored_channels),
       blocked_roles: Array.from(entry.blocked_roles),
       packs: Array.from(entry.packs),
@@ -128,6 +132,7 @@ export async function initDatabase() {
       pack: (data.pack || 'general').toLowerCase(),
       uploaded_by: data.uploaded_by || '',
       origin_guild_id: data.origin_guild_id ?? null,
+      usage_count: Number(data.usage_count) || 0,
       created_at: data.created_at || Date.now(),
     });
   }
@@ -145,6 +150,7 @@ export async function initDatabase() {
       notify_replies: data.notify_replies === false ? 0 : 1,
       use_global_emotes: data.use_global_emotes === false ? 0 : 1,
       log_channel_id: data.log_channel_id ?? null,
+      sticker_channel_id: data.sticker_channel_id ?? null,
       ignored_channels: new Set(data.ignored_channels || []),
       blocked_roles: new Set(data.blocked_roles || []),
       packs: new Set((data.packs || []).map((p) => String(p).toLowerCase())),
@@ -174,6 +180,7 @@ export async function initDatabase() {
       source_message_id: data.source_message_id ?? null,
       uploaded_by: data.uploaded_by || '',
       guild_id: data.guild_id ?? null,
+      usage_count: Number(data.usage_count) || 0,
       created_at: data.created_at || Date.now(),
     });
   }
@@ -196,6 +203,9 @@ export async function initDatabase() {
   console.log(
     `[YocaEmotes/Firebase] Caché lista: ${emotesCache.size} emotes, ${stickersCache.size} stickers, ${guildsCache.size} servidores.`,
   );
+
+  // Batch flush usage counts every 5 minutes to stay well within Firebase Spark limits
+  setInterval(() => flushUsageCounts(), 5 * 60 * 1000).unref();
 }
 
 /**
@@ -383,16 +393,18 @@ export function getGuildConfig(guildId) {
     notify_replies: entry.notify_replies,
     use_global_emotes: entry.use_global_emotes,
     log_channel_id: entry.log_channel_id,
+    sticker_channel_id: entry.sticker_channel_id,
     ignored_channels: Array.from(entry.ignored_channels),
     blocked_roles: Array.from(entry.blocked_roles),
   };
 }
 
-export function updateGuildConfig(guildId, { notifyReplies, useGlobalEmotes, logChannelId }) {
+export function updateGuildConfig(guildId, { notifyReplies, useGlobalEmotes, logChannelId, stickerChannelId }) {
   const entry = ensureGuildEntry(guildId);
   if (notifyReplies !== undefined) entry.notify_replies = notifyReplies ? 1 : 0;
   if (useGlobalEmotes !== undefined) entry.use_global_emotes = useGlobalEmotes ? 1 : 0;
   if (logChannelId !== undefined) entry.log_channel_id = logChannelId;
+  if (stickerChannelId !== undefined) entry.sticker_channel_id = stickerChannelId;
   persistGuild(guildId);
   return getGuildConfig(guildId);
 }
@@ -651,6 +663,63 @@ export function pruneOldWebhookMessages(maxAgeMs = 14 * 24 * 60 * 60 * 1000) {
       webhookMessagesCache.delete(id);
     }
   }
+}
+
+// --- Usage Statistics (batched to Firestore) ---
+export function incrementEmoteUsage(emojiId) {
+  const emote = emotesCache.get(emojiId);
+  if (!emote) return;
+  emote.usage_count = (emote.usage_count || 0) + 1;
+  dirtyEmoteUsage.add(emojiId);
+}
+
+export function incrementStickerUsage(name) {
+  const sticker = stickersCache.get(name.toLowerCase());
+  if (!sticker) return;
+  sticker.usage_count = (sticker.usage_count || 0) + 1;
+  dirtyStickerUsage.add(name.toLowerCase());
+}
+
+export async function flushUsageCounts() {
+  if (!firestore) return;
+  const emoteIds = Array.from(dirtyEmoteUsage);
+  const stickerNames = Array.from(dirtyStickerUsage);
+  dirtyEmoteUsage.clear();
+  dirtyStickerUsage.clear();
+
+  for (const id of emoteIds) {
+    const emote = emotesCache.get(id);
+    if (emote) {
+      await firestore
+        .collection('emotes')
+        .doc(id)
+        .update({ usage_count: emote.usage_count || 0 })
+        .catch(() => {});
+    }
+  }
+
+  for (const name of stickerNames) {
+    const sticker = stickersCache.get(name);
+    if (sticker) {
+      await firestore
+        .collection('stickers')
+        .doc(name)
+        .update({ usage_count: sticker.usage_count || 0 })
+        .catch(() => {});
+    }
+  }
+}
+
+export function getTopEmotes(limit = 10) {
+  return Array.from(emotesCache.values())
+    .sort((a, b) => (b.usage_count || 0) - (a.usage_count || 0) || a.name.localeCompare(b.name))
+    .slice(0, limit);
+}
+
+export function getTopStickers(limit = 10) {
+  return Array.from(stickersCache.values())
+    .sort((a, b) => (b.usage_count || 0) - (a.usage_count || 0) || a.name.localeCompare(b.name))
+    .slice(0, limit);
 }
 
 export function getStats() {

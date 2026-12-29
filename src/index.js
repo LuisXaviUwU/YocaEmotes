@@ -25,6 +25,7 @@ import {
   syncApplicationEmojis,
   syncGuildEmojis,
 } from './services/emojiSync.js';
+import { handleHttpRequest } from './services/webCatalog.js';
 
 const token = process.env.DISCORD_TOKEN;
 if (!token) {
@@ -32,18 +33,10 @@ if (!token) {
   process.exit(1);
 }
 
-// Servidor HTTP ligero para Render (auto-ping / healthcheck)
+// Servidor HTTP ligero para Render (catálogo web en / + healthcheck en /health)
 const port = process.env.PORT;
 if (port) {
-  const server = http.createServer((req, res) => {
-    if (req.url === '/health' || req.url === '/') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, bot: 'YocaEmotes', author: 'CapiLuisXaviHDX' }));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
+  const server = http.createServer(handleHttpRequest);
 
   server.listen(port, () => {
     console.log(`[YocaEmotes] Servidor HTTP escuchando en puerto ${port} (Render ready)`);

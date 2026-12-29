@@ -28,8 +28,11 @@ import {
   getGuildPacks,
   getStats,
   getSticker,
+  getTopEmotes,
+  getTopStickers,
   getUserAliases,
-  getWebhookMessage,
+  incrementEmoteUsage,
+  incrementStickerUsage,
   linkEmoteToGuild,
   linkPackToGuild,
   listPacks,
@@ -43,9 +46,7 @@ import {
   unlinkPackFromGuild,
   updateGuildConfig,
 } from '../db.js';
-import { replaceEmoteAliases, resolveStickerUrl } from '../handlers/messageHandler.js';
-import { logAuditEvent } from '../services/auditLogger.js';
-import { getOrCreateChannelWebhook } from '../services/webhookSender.js';
+import { resolveStickerUrl } from '../handlers/messageHandler.js';
 
 const NAME_REGEX = /^[a-zA-Z0-9_]{2,32}$/;
 const CUSTOM_EMOJI_TAG_REGEX = /^<(a?):([a-zA-Z0-9_]{2,32}):(\d+)>$/;
@@ -120,6 +121,23 @@ const emoteCommand = new SlashCommandBuilder()
       .addStringOption((opt) =>
         opt.setName('nombre').setDescription('Nombre del emote').setRequired(true).setAutocomplete(true),
       ),
+  )
+  .addSubcommand((sub) =>
+    sub
+      .setName('robar')
+      .setDescription('Clona uno o varios emojis de otros servidores hacia YocaEmotes')
+      .addStringOption((opt) =>
+        opt.setName('emojis').setDescription('Pega uno o varios emojis (<:nombre:id>)').setRequired(true),
+      )
+      .addStringOption((opt) =>
+        opt.setName('nombre').setDescription('Nombre personalizado (solo si robas 1 emoji)').setRequired(false),
+      )
+      .addStringOption((opt) =>
+        opt.setName('pack').setDescription('Pack destino (por defecto: yocapi_pr)').setRequired(false),
+      ),
+  )
+  .addSubcommand((sub) =>
+    sub.setName('top').setDescription('Muestra los emotes y stickers más usados de la comunidad'),
   );
 
 const packCommand = new SlashCommandBuilder()
@@ -243,6 +261,13 @@ const configCommand = new SlashCommandBuilder()
   )
   .addChannelOption((opt) =>
     opt
+      .setName('canal_stickers')
+      .setDescription('Canal privado donde guardar archivos de stickers sin que se borren')
+      .addChannelTypes(ChannelType.GuildText)
+      .setRequired(false),
+  )
+  .addChannelOption((opt) =>
+    opt
       .setName('ignorar_canal')
       .setDescription('Activa/desactiva ignorar un canal para reemplazos automáticos')
       .addChannelTypes(ChannelType.GuildText)
@@ -259,12 +284,12 @@ const infoCommand = new SlashCommandBuilder()
   .setName('info')
   .setDescription('Información sobre YocaEmotes y comandos disponibles');
 
-const editAppContextCommand = new ContextMenuCommandBuilder()
-  .setName('Editar mensaje APP')
-  .setType(ApplicationCommandType.Message);
-
 const reactContextCommand = new ContextMenuCommandBuilder()
   .setName('Reaccionar con emote')
+  .setType(ApplicationCommandType.Message);
+
+const stealContextCommand = new ContextMenuCommandBuilder()
+  .setName('Guardar en YocaEmotes')
   .setType(ApplicationCommandType.Message);
 
 export const commandDefinitions = [
@@ -276,8 +301,8 @@ export const commandDefinitions = [
   jumboCommand,
   configCommand,
   infoCommand,
-  editAppContextCommand,
   reactContextCommand,
+  stealContextCommand,
 ].map((c) => c.toJSON());
 
 function hasManageExpressions(member) {
@@ -336,12 +361,13 @@ export async function handleAutocomplete(interaction) {
       interaction.commandName !== 'emote' || sub === 'enviar' || sub === 'desvincular';
 
     const source = useGuildScope && interaction.guildId
-      ? Array.from(getAvailableEmotesForGuild(interaction.guildId, interaction.user.id).entries()).map(
-          ([alias, e]) => ({
+      ? Array.from(getAvailableEmotesForGuild(interaction.guildId, interaction.user.id).entries())
+          .filter(([, e]) => interaction.commandName !== 'react' || e.source_guild_id !== interaction.guildId)
+          .sort(([, a], [, b]) => Number(Boolean(a.is_shared_guild_emoji)) - Number(Boolean(b.is_shared_guild_emoji)))
+          .map(([alias, e]) => ({
             name: `${alias} [${e.pack}]`,
             value: alias,
-          }),
-        )
+          }))
       : getAllEmotes(false).map((e) => ({
           name: `${e.name} [${e.pack}]`,
           value: e.name,
@@ -366,85 +392,272 @@ export async function handleContextMenu(interaction) {
       return;
     }
 
-    const available = getAvailableEmotesForGuild(interaction.guildId, interaction.user.id);
-    if (available.size === 0) {
+    const payload = buildReactMenuPayload(
+      interaction.guildId,
+      interaction.user.id,
+      interaction.targetMessage.channelId,
+      interaction.targetMessage.id,
+      1,
+    );
+
+    await interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  if (interaction.commandName === 'Guardar en YocaEmotes') {
+    if (!interaction.guildId) {
+      await interaction.reply({ content: 'Solo disponible en servidores.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (!hasManageExpressions(interaction.member)) {
       await interaction.reply({
-        content: 'No hay emotes disponibles en este servidor. Sube uno con `/emote subir`.',
+        content: 'Necesitas permiso **Gestionar expresiones** o **Administrar servidor** para guardar emotes.',
         flags: MessageFlags.Ephemeral,
       });
       return;
     }
 
-    const entries = Array.from(available.entries()).slice(0, 25);
-    const select = new StringSelectMenuBuilder()
-      .setCustomId(`react_select:${interaction.targetMessage.channelId}:${interaction.targetMessage.id}`)
-      .setPlaceholder('Elige un emote para reaccionar...')
-      .addOptions(
-        entries.map(([alias, emote]) => ({
-          label: `:${alias}:`,
-          description: `Pack: ${emote.pack}`.slice(0, 100),
-          value: alias,
-          emoji: { id: emote.emoji_id, name: emote.name, animated: Boolean(emote.animated) },
-        })),
-      );
+    const target = interaction.targetMessage;
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-    const writeBtn = new ButtonBuilder()
-      .setCustomId(`react_modal_btn:${interaction.targetMessage.channelId}:${interaction.targetMessage.id}`)
+    const { added, errors } = await stealEmojisFromText(
+      interaction.client,
+      target.content || '',
+      'yocapi_pr',
+      interaction.user.id,
+      interaction.guildId,
+      null,
+    );
+
+    // Also check if the message has an image attachment or Discord sticker when no custom emojis were in text
+    if (added.length === 0 && target.stickers?.size > 0) {
+      const stk = target.stickers.first();
+      const safeName = (stk.name || 'sticker').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 32) || 'sticker';
+      addSticker({
+        name: safeName,
+        url: stk.url,
+        sourceChannelId: null,
+        sourceMessageId: null,
+        uploadedBy: interaction.user.id,
+        guildId: interaction.guildId,
+      });
+      await interaction.editReply(`✅ Sticker guardado como \`[${safeName}]\` en YocaEmotes.`);
+      return;
+    }
+
+    if (added.length === 0 && errors.length === 0) {
+      await interaction.editReply('No encontré emojis personalizados ni stickers en ese mensaje para guardar.');
+      return;
+    }
+
+    const lines = [];
+    if (added.length > 0) lines.push(`✅ **Guardados (${added.length}):** ${added.join(' ')}`);
+    if (errors.length > 0) lines.push(`⚠️ **Errores (${errors.length}):** ${errors.slice(0, 3).join('; ')}`);
+    await interaction.editReply(lines.join('\n'));
+    return;
+  }
+}
+
+function buildReactMenuPayload(guildId, userId, channelId, messageId, page = 1) {
+  const available = getAvailableEmotesForGuild(guildId, userId);
+  const allEntries = Array.from(available.entries())
+    .filter(([, emote]) => emote.source_guild_id !== guildId)
+    .sort(([, a], [, b]) => {
+      const sharedDiff = Number(Boolean(a.is_shared_guild_emoji)) - Number(Boolean(b.is_shared_guild_emoji));
+      if (sharedDiff !== 0) return sharedDiff;
+      return (b.usage_count || 0) - (a.usage_count || 0);
+    });
+
+  if (allEntries.length === 0) {
+    return {
+      content: 'No hay emotes de YocaEmotes disponibles para reaccionar. Sube uno con `/emote subir`.',
+      components: [],
+    };
+  }
+
+  const pageSize = 25;
+  const totalPages = Math.max(1, Math.ceil(allEntries.length / pageSize));
+  const safePage = Math.max(1, Math.min(page, totalPages));
+  const entries = allEntries.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(`react_select:${channelId}:${messageId}`)
+    .setPlaceholder(`Elige un emote (pág. ${safePage}/${totalPages})...`)
+    .addOptions(
+      entries.map(([alias, emote]) => ({
+        label: `:${alias}:`,
+        description: `Pack: ${emote.pack}`.slice(0, 100),
+        value: alias,
+        emoji: { id: emote.emoji_id, name: emote.name, animated: Boolean(emote.animated) },
+      })),
+    );
+
+  const btnRow = new ActionRowBuilder();
+  if (totalPages > 1) {
+    btnRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`react_page:${channelId}:${messageId}:${safePage - 1}`)
+        .setLabel('◀️')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(safePage <= 1),
+      new ButtonBuilder()
+        .setCustomId(`react_page:${channelId}:${messageId}:${safePage + 1}`)
+        .setLabel('▶️')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(safePage >= totalPages),
+    );
+  }
+  btnRow.addComponents(
+    new ButtonBuilder()
+      .setCustomId(`react_modal_btn:${channelId}:${messageId}`)
       .setLabel('Escribir nombre...')
-      .setStyle(ButtonStyle.Secondary);
+      .setStyle(ButtonStyle.Primary),
+  );
 
-    await interaction.reply({
-      content: 'Elige un emote de la lista o escribe su nombre (también puedes responder en el chat con `+:nombre`):',
-      components: [
-        new ActionRowBuilder().addComponents(select),
-        new ActionRowBuilder().addComponents(writeBtn),
-      ],
-      flags: MessageFlags.Ephemeral,
-    });
-    return;
+  return {
+    content: `Elige un emote de la lista (${allEntries.length} disponibles) o responde en el chat con \`+:nombre\`:`,
+    components: [new ActionRowBuilder().addComponents(select), btnRow],
+  };
+}
+
+function buildEmoteListPayload(guildId, userId, packFilter = 'all', page = 1) {
+  const availableMap = getAvailableEmotesForGuild(guildId, userId);
+  let items = Array.from(availableMap.entries()).map(([alias, emote]) => ({ alias, emote }));
+  const normalizedPack = (packFilter || 'all').toLowerCase();
+
+  if (normalizedPack !== 'all') {
+    items = items.filter((item) => item.emote.pack.toLowerCase() === normalizedPack);
   }
 
-  if (interaction.commandName !== 'Editar mensaje APP') return;
+  const pageSize = 20;
+  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+  const safePage = Math.max(1, Math.min(page, totalPages));
+  const slice = items.slice((safePage - 1) * pageSize, safePage * pageSize);
 
-  const target = interaction.targetMessage;
-  if (!target.guild || !target.webhookId) {
-    await interaction.reply({
-      content: 'Solo puedes editar mensajes enviados por el webhook de **YocaEmotes** (`APP`).',
-      flags: MessageFlags.Ephemeral,
-    });
-    return;
+  const description = slice.length > 0
+    ? slice.map(({ alias, emote }) => `${formatEmojiTag(emote)} \`:${alias}:\` — *${emote.pack}*`).join('\n')
+    : 'No hay emotes en este pack.';
+
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle(`Emotes de YocaEmotes (${items.length})`)
+    .setDescription(description)
+    .setFooter({ text: `Página ${safePage} de ${totalPages} • Pack: ${normalizedPack === 'all' ? 'Todos' : normalizedPack} • Escribe :alias` });
+
+  const components = [];
+  const packs = listPacks().slice(0, 24);
+  if (packs.length > 0) {
+    const packMenu = new StringSelectMenuBuilder()
+      .setCustomId('emote_list_pack')
+      .setPlaceholder('Filtrar por pack...')
+      .addOptions([
+        { label: 'Todos los packs', value: 'all', default: normalizedPack === 'all' },
+        ...packs.map((p) => ({
+          label: `${p.pack} (${p.count})`.slice(0, 100),
+          value: p.pack.toLowerCase(),
+          default: normalizedPack === p.pack.toLowerCase(),
+        })),
+      ]);
+    components.push(new ActionRowBuilder().addComponents(packMenu));
   }
 
-  const record = getWebhookMessage(target.id);
-  if (!record || record.author_id !== interaction.user.id) {
-    await interaction.reply({
-      content: 'Solo el autor original de este mensaje `APP` puede editarlo.',
-      flags: MessageFlags.Ephemeral,
-    });
-    return;
+  if (totalPages > 1) {
+    components.push(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`emote_list_page:${normalizedPack}:${safePage - 1}`)
+          .setLabel('◀️ Anterior')
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(safePage <= 1),
+        new ButtonBuilder()
+          .setCustomId(`emote_list_page:${normalizedPack}:${safePage + 1}`)
+          .setLabel('Siguiente ▶️')
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(safePage >= totalPages),
+      ),
+    );
   }
 
-  const modal = new ModalBuilder()
-    .setCustomId(`edit_app_msg:${target.channelId}:${target.id}`)
-    .setTitle('Editar mensaje APP');
+  return { embeds: [embed], components };
+}
 
-  const input = new TextInputBuilder()
-    .setCustomId('new_content')
-    .setLabel('Nuevo contenido (puedes usar :emotes:)')
-    .setStyle(TextInputStyle.Paragraph)
-    .setMaxLength(2000)
-    .setRequired(true)
-    .setValue((target.content || '').slice(0, 2000));
+function buildStickerListPayload(page = 1) {
+  const stickers = getAllStickers();
+  const pageSize = 20;
+  const totalPages = Math.max(1, Math.ceil(stickers.length / pageSize));
+  const safePage = Math.max(1, Math.min(page, totalPages));
+  const slice = stickers.slice((safePage - 1) * pageSize, safePage * pageSize);
 
-  modal.addComponents(new ActionRowBuilder().addComponents(input));
-  await interaction.showModal(modal);
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle(`Stickers de YocaEmotes (${stickers.length})`)
+    .setDescription(slice.map((s) => `• \`[${s.name}]\``).join('\n') || 'Aún no hay stickers.')
+    .setFooter({ text: `Página ${safePage} de ${totalPages} • Escribe [nombre] en el chat` });
+
+  const components = [];
+  if (totalPages > 1) {
+    components.push(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`sticker_list_page:${safePage - 1}`)
+          .setLabel('◀️ Anterior')
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(safePage <= 1),
+        new ButtonBuilder()
+          .setCustomId(`sticker_list_page:${safePage + 1}`)
+          .setLabel('Siguiente ▶️')
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(safePage >= totalPages),
+      ),
+    );
+  }
+
+  return { embeds: [embed], components };
+}
+
+async function stealEmojisFromText(client, text, pack, uploadedBy, guildId, customName = null) {
+  const regex = /<(a?):([a-zA-Z0-9_]{2,32}):(\d+)>/g;
+  const matches = Array.from(text.matchAll(regex)).slice(0, 10);
+  const added = [];
+  const errors = [];
+
+  for (let i = 0; i < matches.length; i++) {
+    const [, animFlag, origName, emojiId] = matches[i];
+    const animated = Boolean(animFlag);
+    const name = matches.length === 1 && customName ? customName : origName;
+    const url = getEmojiCdnUrl({ emoji_id: emojiId, animated }, 256);
+
+    try {
+      const created = await client.application.emojis.create({ attachment: url, name });
+      addEmote({
+        emojiId: created.id,
+        name: created.name,
+        animated: Boolean(created.animated),
+        pack,
+        uploadedBy,
+        originGuildId: guildId,
+      });
+      added.push(`${created.toString()} (\`:${created.name}:\`)`);
+    } catch (err) {
+      errors.push(`${origName}: ${err?.message ?? 'error al clonar'}`);
+    }
+  }
+
+  return { added, errors };
 }
 
 /**
- * Handles StringSelectMenu interactions (e.g. quick react menu).
+ * Handles StringSelectMenu interactions (quick react menu & emote list pack filter).
  * @param {import('discord.js').StringSelectMenuInteraction} interaction
  */
 export async function handleSelectMenu(interaction) {
+  if (interaction.customId === 'emote_list_pack') {
+    const packFilter = interaction.values[0] || 'all';
+    const payload = buildEmoteListPayload(interaction.guildId, interaction.user.id, packFilter, 1);
+    await interaction.update(payload);
+    return;
+  }
+
   if (!interaction.customId.startsWith('react_select:')) return;
   const [, channelId, messageId] = interaction.customId.split(':');
   const alias = interaction.values[0];
@@ -459,6 +672,7 @@ export async function handleSelectMenu(interaction) {
   try {
     const channel = await interaction.guild.channels.fetch(channelId);
     const targetMsg = await channel.messages.fetch(messageId);
+    incrementEmoteUsage(emote.emoji_id);
     await targetMsg.react(formatEmojiTag(emote));
     await interaction.update({ content: `✅ Reaccionado con ${formatEmojiTag(emote)}.`, components: [] });
   } catch (err) {
@@ -470,10 +684,37 @@ export async function handleSelectMenu(interaction) {
 }
 
 /**
- * Handles Button interactions (e.g. open modal to type custom emote name for reaction).
+ * Handles Button interactions (pagination & quick react modal button).
  * @param {import('discord.js').ButtonInteraction} interaction
  */
 export async function handleButton(interaction) {
+  if (interaction.customId.startsWith('emote_list_page:')) {
+    const [, packFilter, pageStr] = interaction.customId.split(':');
+    const payload = buildEmoteListPayload(interaction.guildId, interaction.user.id, packFilter, Number(pageStr) || 1);
+    await interaction.update(payload);
+    return;
+  }
+
+  if (interaction.customId.startsWith('sticker_list_page:')) {
+    const [, pageStr] = interaction.customId.split(':');
+    const payload = buildStickerListPayload(Number(pageStr) || 1);
+    await interaction.update(payload);
+    return;
+  }
+
+  if (interaction.customId.startsWith('react_page:')) {
+    const [, channelId, messageId, pageStr] = interaction.customId.split(':');
+    const payload = buildReactMenuPayload(
+      interaction.guildId,
+      interaction.user.id,
+      channelId,
+      messageId,
+      Number(pageStr) || 1,
+    );
+    await interaction.update(payload);
+    return;
+  }
+
   if (!interaction.customId.startsWith('react_modal_btn:')) return;
   const [, channelId, messageId] = interaction.customId.split(':');
 
@@ -494,7 +735,7 @@ export async function handleButton(interaction) {
 }
 
 /**
- * Handles Modal submissions (Edit APP message & React with emote).
+ * Handles Modal submissions (React with emote).
  * @param {import('discord.js').ModalSubmitInteraction} interaction
  */
 export async function handleModalSubmit(interaction) {
@@ -513,57 +754,12 @@ export async function handleModalSubmit(interaction) {
     try {
       const channel = await interaction.guild.channels.fetch(channelId);
       const targetMsg = await channel.messages.fetch(messageId);
+      incrementEmoteUsage(emote.emoji_id);
       await targetMsg.react(formatEmojiTag(emote));
       await interaction.editReply(`✅ Reaccionado con ${formatEmojiTag(emote)}.`);
     } catch (err) {
       await interaction.editReply(`❌ No se pudo reaccionar: ${err?.message ?? 'verifica permisos.'}`);
     }
-    return;
-  }
-
-  if (!interaction.customId.startsWith('edit_app_msg:')) return;
-  const [, channelId, messageId] = interaction.customId.split(':');
-
-  const record = getWebhookMessage(messageId);
-  if (!record || record.author_id !== interaction.user.id) {
-    await interaction.reply({
-      content: 'No tienes permiso para editar este mensaje.',
-      flags: MessageFlags.Ephemeral,
-    });
-    return;
-  }
-
-  const rawText = interaction.fields.getTextInputValue('new_content').trim();
-  const available = getAvailableEmotesForGuild(interaction.guildId, interaction.user.id);
-  const { text } = replaceEmoteAliases(rawText, available);
-
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
-  try {
-    const channel = await interaction.guild.channels.fetch(channelId);
-    const webhookClient = await getOrCreateChannelWebhook(channel);
-    if (!webhookClient) {
-      await interaction.editReply('❌ No tengo permiso `Manage Webhooks` en ese canal.');
-      return;
-    }
-
-    const threadId = channel.isThread() ? channel.id : undefined;
-    await webhookClient.editMessage(messageId, {
-      content: text,
-      threadId,
-    });
-
-    logAuditEvent(interaction.guild, {
-      action: 'edit',
-      authorId: interaction.user.id,
-      channelId,
-      content: text,
-      messageUrl: `https://discord.com/channels/${interaction.guildId}/${channelId}/${messageId}`,
-    });
-
-    await interaction.editReply('✅ Mensaje actualizado.');
-  } catch (err) {
-    await interaction.editReply(`❌ No se pudo editar el mensaje: ${err?.message ?? 'error desconocido'}`);
   }
 }
 
@@ -754,13 +950,7 @@ export async function handleCommand(interaction) {
         });
         return;
       }
-      const lines = stickers.slice(0, 30).map((s) => `• \`[${s.name}]\``);
-      const embed = new EmbedBuilder()
-        .setColor(0x5865f2)
-        .setTitle(`Stickers de YocaEmotes (${stickers.length})`)
-        .setDescription(lines.join('\n'))
-        .setFooter({ text: 'Escribe [nombre] en el chat o usa /sticker enviar' });
-      await interaction.reply({ embeds: [embed] });
+      await interaction.reply(buildStickerListPayload(1));
       return;
     }
 
@@ -772,9 +962,9 @@ export async function handleCommand(interaction) {
         return;
       }
       await interaction.deferReply();
+      incrementStickerUsage(sticker.name);
       const url = await resolveStickerUrl(interaction.client, sticker);
-      const embed = new EmbedBuilder().setColor(0x2b2d31).setImage(url);
-      await interaction.editReply({ embeds: [embed] });
+      await interaction.editReply({ files: [url] });
       return;
     }
 
@@ -807,21 +997,44 @@ export async function handleCommand(interaction) {
       }
 
       await interaction.deferReply();
-      // Re-upload to our reply message so Discord stores a permanent copy we can refresh later
-      const sentReply = await interaction.editReply({
-        content: `✅ Sticker guardado como \`[${name}]\` (sin usar slots del servidor).`,
-        files: [attachment.url],
-      });
+      const guildCfg = getGuildConfig(interaction.guildId);
+      let storageMsg = null;
 
-      const storedAttachment = sentReply.attachments.first();
-      addSticker({
-        name,
-        url: storedAttachment?.url ?? attachment.url,
-        sourceChannelId: sentReply.channelId,
-        sourceMessageId: sentReply.id,
-        uploadedBy: interaction.user.id,
-        guildId: interaction.guildId,
-      });
+      if (guildCfg.sticker_channel_id) {
+        const storageChannel = await interaction.guild.channels.fetch(guildCfg.sticker_channel_id).catch(() => null);
+        if (storageChannel?.isTextBased()) {
+          storageMsg = await storageChannel
+            .send({ content: `Sticker \`[${name}]\` subido por <@${interaction.user.id}>`, files: [attachment.url] })
+            .catch(() => null);
+        }
+      }
+
+      if (storageMsg) {
+        const storedAttachment = storageMsg.attachments.first();
+        addSticker({
+          name,
+          url: storedAttachment?.url ?? attachment.url,
+          sourceChannelId: storageMsg.channelId,
+          sourceMessageId: storageMsg.id,
+          uploadedBy: interaction.user.id,
+          guildId: interaction.guildId,
+        });
+        await interaction.editReply(`✅ Sticker guardado como \`[${name}]\` en el canal privado de stickers.`);
+      } else {
+        const sentReply = await interaction.editReply({
+          content: `✅ Sticker guardado como \`[${name}]\` (sin usar slots del servidor).`,
+          files: [attachment.url],
+        });
+        const storedAttachment = sentReply.attachments.first();
+        addSticker({
+          name,
+          url: storedAttachment?.url ?? attachment.url,
+          sourceChannelId: sentReply.channelId,
+          sourceMessageId: sentReply.id,
+          uploadedBy: interaction.user.id,
+          guildId: interaction.guildId,
+        });
+      }
       return;
     }
 
@@ -849,17 +1062,20 @@ export async function handleCommand(interaction) {
     const notifyReplies = interaction.options.getBoolean('notificar_respuestas');
     const useGlobal = interaction.options.getBoolean('emojis_globales');
     const logChannel = interaction.options.getChannel('canal_logs');
+    const stickerChannel = interaction.options.getChannel('canal_stickers');
     const ignoreChannel = interaction.options.getChannel('ignorar_canal');
     const blockedRole = interaction.options.getRole('rol_bloqueado');
 
     const changes = [];
-    if (notifyReplies !== null || useGlobal !== null || logChannel !== null) {
+    if (notifyReplies !== null || useGlobal !== null || logChannel !== null || stickerChannel !== null) {
       updateGuildConfig(interaction.guildId, {
         notifyReplies: notifyReplies ?? undefined,
         useGlobalEmotes: useGlobal ?? undefined,
         logChannelId: logChannel ? logChannel.id : undefined,
+        stickerChannelId: stickerChannel ? stickerChannel.id : undefined,
       });
       if (logChannel) changes.push(`• Canal de logs: <#${logChannel.id}>`);
+      if (stickerChannel) changes.push(`• Canal de stickers: <#${stickerChannel.id}>`);
     }
 
     if (ignoreChannel) {
@@ -880,6 +1096,7 @@ export async function handleCommand(interaction) {
         `• Notificar respuestas APP: **${current.notify_replies ? 'Activado' : 'Desactivado'}**\n` +
         `• Emotes globales y compartidos: **${current.use_global_emotes ? 'Activado' : 'Desactivado'}**\n` +
         `• Canal de logs: ${current.log_channel_id ? `<#${current.log_channel_id}>` : '*No configurado*'}\n` +
+        `• Canal de stickers: ${current.sticker_channel_id ? `<#${current.sticker_channel_id}>` : '*No configurado*'}\n` +
         `• Canales ignorados: **${current.ignored_channels.length}**\n` +
         `• Roles bloqueados: **${current.blocked_roles.length}**`,
       flags: MessageFlags.Ephemeral,
@@ -963,7 +1180,33 @@ export async function handleCommand(interaction) {
         return;
       }
 
+      incrementEmoteUsage(emote.emoji_id);
       await interaction.reply(formatEmojiTag(emote));
+      return;
+    }
+
+    if (sub === 'top') {
+      const topEmotes = getTopEmotes(10).filter((e) => (e.usage_count || 0) > 0);
+      const topStickers = getTopStickers(5).filter((s) => (s.usage_count || 0) > 0);
+
+      const emoteLines = topEmotes.length > 0
+        ? topEmotes.map((e, i) => `**${i + 1}.** ${formatEmojiTag(e)} \`:${e.name}:\` — **${e.usage_count}** usos`).join('\n')
+        : '*Aún no hay usos registrados.*';
+
+      const stickerLines = topStickers.length > 0
+        ? topStickers.map((s, i) => `**${i + 1}.** \`[${s.name}]\` — **${s.usage_count}** usos`).join('\n')
+        : '*Aún no hay usos registrados.*';
+
+      const embed = new EmbedBuilder()
+        .setColor(0x5865f2)
+        .setTitle('Top más usados — YocaEmotes')
+        .addFields(
+          { name: 'Top Emotes', value: emoteLines },
+          { name: 'Top Stickers', value: stickerLines },
+        )
+        .setFooter({ text: 'yocapi_pr • Estadísticas de uso' });
+
+      await interaction.reply({ embeds: [embed] });
       return;
     }
 
@@ -989,39 +1232,19 @@ export async function handleCommand(interaction) {
     }
 
     if (sub === 'lista') {
-      const packFilter = interaction.options.getString('pack')?.trim().toLowerCase();
+      const packFilter = interaction.options.getString('pack')?.trim().toLowerCase() ?? 'all';
       const page = interaction.options.getInteger('pagina') ?? 1;
       const availableMap = getAvailableEmotesForGuild(interaction.guildId, interaction.user.id);
-      let items = Array.from(availableMap.entries()).map(([alias, emote]) => ({ alias, emote }));
 
-      if (packFilter) {
-        items = items.filter((item) => item.emote.pack.toLowerCase() === packFilter);
-      }
-
-      if (items.length === 0) {
+      if (availableMap.size === 0) {
         await interaction.reply({
-          content: 'No hay emotes disponibles con ese filtro. Usa `/emote subir` para agregar el primero.',
+          content: 'No hay emotes disponibles aún. Usa `/emote subir` o `/emote robar` para agregar el primero.',
           flags: MessageFlags.Ephemeral,
         });
         return;
       }
 
-      const pageSize = 20;
-      const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
-      const safePage = Math.min(page, totalPages);
-      const slice = items.slice((safePage - 1) * pageSize, safePage * pageSize);
-
-      const description = slice
-        .map(({ alias, emote }) => `${formatEmojiTag(emote)} \`:${alias}:\` — *${emote.pack}*`)
-        .join('\n');
-
-      const embed = new EmbedBuilder()
-        .setColor(0x5865f2)
-        .setTitle(`Emotes de YocaEmotes (${items.length})`)
-        .setDescription(description)
-        .setFooter({ text: `Página ${safePage} de ${totalPages} • Escribe :alias: en el chat` });
-
-      await interaction.reply({ embeds: [embed] });
+      await interaction.reply(buildEmoteListPayload(interaction.guildId, interaction.user.id, packFilter, page));
       return;
     }
 
@@ -1030,6 +1253,41 @@ export async function handleCommand(interaction) {
         content: 'Necesitas el permiso **Gestionar expresiones** o **Administrar servidor** para usar este comando.',
         flags: MessageFlags.Ephemeral,
       });
+      return;
+    }
+
+    if (sub === 'robar') {
+      const rawEmojis = interaction.options.getString('emojis', true);
+      const customName = interaction.options.getString('nombre')?.trim() ?? null;
+      const pack = (interaction.options.getString('pack') ?? 'yocapi_pr').trim().toLowerCase();
+
+      if (customName && !NAME_REGEX.test(customName)) {
+        await interaction.reply({
+          content: 'El nombre debe tener entre 2 y 32 caracteres (solo letras, números y `_`).',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      await interaction.deferReply();
+      const { added, errors } = await stealEmojisFromText(
+        interaction.client,
+        rawEmojis,
+        pack,
+        interaction.user.id,
+        interaction.guildId,
+        customName,
+      );
+
+      if (added.length === 0 && errors.length === 0) {
+        await interaction.editReply('❌ No encontré ningún emoji personalizado válido (`<:nombre:id>` o `<a:nombre:id>`).');
+        return;
+      }
+
+      const parts = [];
+      if (added.length > 0) parts.push(`✅ **Clonados en el pack ${pack}:** ${added.join(' ')}`);
+      if (errors.length > 0) parts.push(`⚠️ **Errores:** ${errors.slice(0, 3).join('; ')}`);
+      await interaction.editReply(parts.join('\n'));
       return;
     }
 

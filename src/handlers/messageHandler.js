@@ -5,6 +5,8 @@ import {
   getGuildConfig,
   getSticker,
   getWebhookMessage,
+  incrementEmoteUsage,
+  incrementStickerUsage,
   isChannelOrMemberBlocked,
   saveWebhookMessage,
   updateStickerUrl,
@@ -60,6 +62,7 @@ export function replaceEmoteAliases(content, availableEmotes) {
         const emote = findEmote(alias, availableEmotes, normalizedIndex);
         if (!emote) return fullMatch;
         replaced = true;
+        incrementEmoteUsage(emote.emoji_id);
         return formatEmojiTag(emote);
       });
 
@@ -68,6 +71,7 @@ export function replaceEmoteAliases(content, availableEmotes) {
         const emote = findEmote(alias, availableEmotes, normalizedIndex);
         if (!emote) return fullMatch;
         replaced = true;
+        incrementEmoteUsage(emote.emoji_id);
         return `${lead}${formatEmojiTag(emote)}`;
       });
 
@@ -75,6 +79,7 @@ export function replaceEmoteAliases(content, availableEmotes) {
         const emote = findEmote(alias, availableEmotes, normalizedIndex);
         if (!emote) return fullMatch;
         replaced = true;
+        incrementEmoteUsage(emote.emoji_id);
         return `${lead}${formatEmojiTag(emote)}`;
       });
 
@@ -257,6 +262,7 @@ async function processMessageForReplacement(message, { isEdit = false } = {}) {
       }
 
       if (targetMsg) {
+        incrementEmoteUsage(emote.emoji_id);
         await targetMsg.react(formatEmojiTag(emote)).catch(() => {});
         const botPerms = message.guild.members.me?.permissionsIn(message.channel);
         if (botPerms?.has(PermissionFlagsBits.ManageMessages) && message.deletable) {
@@ -300,16 +306,6 @@ async function processMessageForReplacement(message, { isEdit = false } = {}) {
   const replyEmbed = await buildReplyEmbed(message);
   if (replyEmbed) embeds.push(replyEmbed);
 
-  for (const sticker of stickers) {
-    if (embeds.length >= 10) break;
-    const stickerUrl = await resolveStickerUrl(message.client, sticker);
-    embeds.push(new EmbedBuilder().setColor(0x2b2d31).setImage(stickerUrl));
-  }
-
-  for (const le of linkEmbeds) {
-    if (embeds.length < 10) embeds.push(le);
-  }
-
   // Protect Render's 5 GB outbound bandwidth: only re-upload small images (<= 2 MB); link larger files
   const files = [];
   const extraLinks = [];
@@ -319,6 +315,20 @@ async function processMessageForReplacement(message, { isEdit = false } = {}) {
     } else {
       extraLinks.push(att.url);
     }
+  }
+
+  for (const sticker of stickers) {
+    incrementStickerUsage(sticker.name);
+    const stickerUrl = await resolveStickerUrl(message.client, sticker);
+    if (files.length < 10) {
+      files.push(stickerUrl);
+    } else if (embeds.length < 10) {
+      embeds.push(new EmbedBuilder().setColor(0x2b2d31).setImage(stickerUrl));
+    }
+  }
+
+  for (const le of linkEmbeds) {
+    if (embeds.length < 10) embeds.push(le);
   }
 
   let finalContent = `${textAfterSticker}${extraLinks.length ? `\n${extraLinks.join('\n')}` : ''}`.trim();
