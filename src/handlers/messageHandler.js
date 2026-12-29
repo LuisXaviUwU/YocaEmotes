@@ -17,6 +17,7 @@ const EXACT_ALIAS_REGEX = /:{1,2}([\p{L}\p{N}_]{2,32}):{1,2}/gu;
 const SPACED_ALIAS_REGEX = /(^|\s):(?:\s+([\p{L}\p{N}_]{2,32})\s*:|([\p{L}\p{N}_]{2,32})\s+:)/gu;
 const OPEN_ALIAS_REGEX = /(^|\s):\s*([\p{L}\p{N}_]{2,32})(?=$|[\s.,!?)\]])/gu;
 const STICKER_REGEX = /\[\s*([\p{L}\p{N}_]{2,32})\s*\]/gu;
+const QUICK_REACT_REGEX = /^\+\s*:\s*([\p{L}\p{N}_]{2,32})\s*:?$/u;
 const MSG_LINK_REGEX = /https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)/g;
 
 function stripAccents(str) {
@@ -239,6 +240,31 @@ async function processMessageForReplacement(message, { isEdit = false } = {}) {
 
   if (isChannelOrMemberBlocked(message.guild.id, message.channel.id, message.member)) {
     return;
+  }
+
+  // Quick reaction shortcut: reply with "+:emote" or send "+:emote" to react to the previous message
+  const quickReactMatch = !isEdit ? message.content.trim().match(QUICK_REACT_REGEX) : null;
+  if (quickReactMatch) {
+    const available = getAvailableEmotesForGuild(message.guild.id, message.author.id);
+    const emote = findEmote(quickReactMatch[1], available, buildNormalizedIndex(available));
+    if (emote) {
+      let targetMsg = null;
+      if (message.reference?.messageId) {
+        targetMsg = await message.fetchReference().catch(() => null);
+      } else {
+        const recent = await message.channel.messages.fetch({ limit: 2, before: message.id }).catch(() => null);
+        targetMsg = recent?.first() ?? null;
+      }
+
+      if (targetMsg) {
+        await targetMsg.react(formatEmojiTag(emote)).catch(() => {});
+        const botPerms = message.guild.members.me?.permissionsIn(message.channel);
+        if (botPerms?.has(PermissionFlagsBits.ManageMessages) && message.deletable) {
+          await message.delete().catch(() => {});
+        }
+        return;
+      }
+    }
   }
 
   const availableEmotes = message.content.includes(':')

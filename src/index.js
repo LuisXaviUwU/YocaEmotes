@@ -12,9 +12,11 @@ import { initDatabase, pruneOldWebhookMessages, removeSharedGuild } from './db.j
 import {
   commandDefinitions,
   handleAutocomplete,
+  handleButton,
   handleCommand,
   handleContextMenu,
   handleModalSubmit,
+  handleSelectMenu,
 } from './commands/index.js';
 import { handleMessageCreate, handleMessageUpdate } from './handlers/messageHandler.js';
 import { handleReactionAdd } from './handlers/reactionHandler.js';
@@ -151,6 +153,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (interaction.isMessageContextMenuCommand()) {
       await handleContextMenu(interaction);
+      return;
+    }
+
+    if (interaction.isStringSelectMenu()) {
+      await handleSelectMenu(interaction);
+      return;
+    }
+
+    if (interaction.isButton()) {
+      await handleButton(interaction);
       return;
     }
 

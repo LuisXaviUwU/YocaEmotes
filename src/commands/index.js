@@ -1,6 +1,8 @@
 import {
   ActionRowBuilder,
   ApplicationCommandType,
+  ButtonBuilder,
+  ButtonStyle,
   ChannelType,
   ContextMenuCommandBuilder,
   EmbedBuilder,
@@ -8,6 +10,7 @@ import {
   ModalBuilder,
   PermissionFlagsBits,
   SlashCommandBuilder,
+  StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
 } from 'discord.js';
@@ -260,6 +263,10 @@ const editAppContextCommand = new ContextMenuCommandBuilder()
   .setName('Editar mensaje APP')
   .setType(ApplicationCommandType.Message);
 
+const reactContextCommand = new ContextMenuCommandBuilder()
+  .setName('Reaccionar con emote')
+  .setType(ApplicationCommandType.Message);
+
 export const commandDefinitions = [
   emoteCommand,
   packCommand,
@@ -270,6 +277,7 @@ export const commandDefinitions = [
   configCommand,
   infoCommand,
   editAppContextCommand,
+  reactContextCommand,
 ].map((c) => c.toJSON());
 
 function hasManageExpressions(member) {
@@ -348,10 +356,54 @@ export async function handleAutocomplete(interaction) {
 }
 
 /**
- * Handles right-click -> Apps -> "Editar mensaje APP".
+ * Handles right-click -> Apps context menu commands.
  * @param {import('discord.js').MessageContextMenuCommandInteraction} interaction
  */
 export async function handleContextMenu(interaction) {
+  if (interaction.commandName === 'Reaccionar con emote') {
+    if (!interaction.guildId) {
+      await interaction.reply({ content: 'Solo disponible en servidores.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const available = getAvailableEmotesForGuild(interaction.guildId, interaction.user.id);
+    if (available.size === 0) {
+      await interaction.reply({
+        content: 'No hay emotes disponibles en este servidor. Sube uno con `/emote subir`.',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const entries = Array.from(available.entries()).slice(0, 25);
+    const select = new StringSelectMenuBuilder()
+      .setCustomId(`react_select:${interaction.targetMessage.channelId}:${interaction.targetMessage.id}`)
+      .setPlaceholder('Elige un emote para reaccionar...')
+      .addOptions(
+        entries.map(([alias, emote]) => ({
+          label: `:${alias}:`,
+          description: `Pack: ${emote.pack}`.slice(0, 100),
+          value: alias,
+          emoji: { id: emote.emoji_id, name: emote.name, animated: Boolean(emote.animated) },
+        })),
+      );
+
+    const writeBtn = new ButtonBuilder()
+      .setCustomId(`react_modal_btn:${interaction.targetMessage.channelId}:${interaction.targetMessage.id}`)
+      .setLabel('Escribir nombre...')
+      .setStyle(ButtonStyle.Secondary);
+
+    await interaction.reply({
+      content: 'Elige un emote de la lista o escribe su nombre (también puedes responder en el chat con `+:nombre`):',
+      components: [
+        new ActionRowBuilder().addComponents(select),
+        new ActionRowBuilder().addComponents(writeBtn),
+      ],
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
   if (interaction.commandName !== 'Editar mensaje APP') return;
 
   const target = interaction.targetMessage;
@@ -389,10 +441,86 @@ export async function handleContextMenu(interaction) {
 }
 
 /**
- * Handles Modal submissions (e.g. Edit APP message).
+ * Handles StringSelectMenu interactions (e.g. quick react menu).
+ * @param {import('discord.js').StringSelectMenuInteraction} interaction
+ */
+export async function handleSelectMenu(interaction) {
+  if (!interaction.customId.startsWith('react_select:')) return;
+  const [, channelId, messageId] = interaction.customId.split(':');
+  const alias = interaction.values[0];
+
+  const available = getAvailableEmotesForGuild(interaction.guildId, interaction.user.id);
+  const emote = available.get(alias.toLowerCase()) ?? getEmoteByName(alias);
+  if (!emote) {
+    await interaction.update({ content: `No encontré el emote \`${alias}\`.`, components: [] });
+    return;
+  }
+
+  try {
+    const channel = await interaction.guild.channels.fetch(channelId);
+    const targetMsg = await channel.messages.fetch(messageId);
+    await targetMsg.react(formatEmojiTag(emote));
+    await interaction.update({ content: `✅ Reaccionado con ${formatEmojiTag(emote)}.`, components: [] });
+  } catch (err) {
+    await interaction.update({
+      content: `❌ No se pudo reaccionar: ${err?.message ?? 'verifica permisos Add Reactions / Use External Emojis.'}`,
+      components: [],
+    });
+  }
+}
+
+/**
+ * Handles Button interactions (e.g. open modal to type custom emote name for reaction).
+ * @param {import('discord.js').ButtonInteraction} interaction
+ */
+export async function handleButton(interaction) {
+  if (!interaction.customId.startsWith('react_modal_btn:')) return;
+  const [, channelId, messageId] = interaction.customId.split(':');
+
+  const modal = new ModalBuilder()
+    .setCustomId(`react_modal:${channelId}:${messageId}`)
+    .setTitle('Reaccionar con emote');
+
+  const input = new TextInputBuilder()
+    .setCustomId('emote_name')
+    .setLabel('Nombre del emote (sin dos puntos)')
+    .setPlaceholder('ej: papi')
+    .setStyle(TextInputStyle.Short)
+    .setMaxLength(32)
+    .setRequired(true);
+
+  modal.addComponents(new ActionRowBuilder().addComponents(input));
+  await interaction.showModal(modal);
+}
+
+/**
+ * Handles Modal submissions (Edit APP message & React with emote).
  * @param {import('discord.js').ModalSubmitInteraction} interaction
  */
 export async function handleModalSubmit(interaction) {
+  if (interaction.customId.startsWith('react_modal:')) {
+    const [, channelId, messageId] = interaction.customId.split(':');
+    const rawName = interaction.fields.getTextInputValue('emote_name').trim().replace(/^:+|:+$/g, '');
+    const available = getAvailableEmotesForGuild(interaction.guildId, interaction.user.id);
+    const emote = available.get(rawName.toLowerCase()) ?? getEmoteByName(rawName);
+
+    if (!emote) {
+      await interaction.reply({ content: `❌ No encontré el emote \`${rawName}\`.`, flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    try {
+      const channel = await interaction.guild.channels.fetch(channelId);
+      const targetMsg = await channel.messages.fetch(messageId);
+      await targetMsg.react(formatEmojiTag(emote));
+      await interaction.editReply(`✅ Reaccionado con ${formatEmojiTag(emote)}.`);
+    } catch (err) {
+      await interaction.editReply(`❌ No se pudo reaccionar: ${err?.message ?? 'verifica permisos.'}`);
+    }
+    return;
+  }
+
   if (!interaction.customId.startsWith('edit_app_msg:')) return;
   const [, channelId, messageId] = interaction.customId.split(':');
 
