@@ -1,5 +1,5 @@
 import { PermissionFlagsBits } from 'discord.js';
-import { deleteWebhookMessageRecord, getWebhookMessage } from '../db.js';
+import { deleteWebhookMessageRecord, getWebhookMessageAsync } from '../db.js';
 import { logAuditEvent } from '../services/auditLogger.js';
 import { getOrCreateChannelWebhook } from '../services/webhookSender.js';
 
@@ -25,7 +25,7 @@ export async function handleReactionAdd(reaction, user) {
   const emojiName = reaction.emoji.name;
   if (emojiName !== '❌' && emojiName !== '❓') return;
 
-  const record = getWebhookMessage(message.id);
+  const record = await getWebhookMessageAsync(message.id);
   if (!record) return;
 
   if (emojiName === '❓') {

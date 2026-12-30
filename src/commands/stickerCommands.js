@@ -7,6 +7,7 @@ import {
 import {
   NAME_REGEX,
   buildStickerListPayload,
+  canManageAsset,
   hasManageExpressions,
   saveStickerFromUrl,
 } from './helpers.js';
@@ -84,9 +85,9 @@ export async function handleStickerCommand(interaction) {
       await interaction.reply({ content: `No existe el sticker \`${name}\`.`, flags: MessageFlags.Ephemeral });
       return;
     }
-    if (sticker.uploaded_by !== interaction.user.id && !hasManageExpressions(interaction.member)) {
+    if (!canManageAsset(interaction, sticker.guild_id, sticker.uploaded_by)) {
       await interaction.reply({
-        content: 'Solo quien lo subió o un administrador puede eliminar este sticker.',
+        content: 'Solo quien lo subió o un administrador del servidor donde se creó puede eliminar este sticker.',
         flags: MessageFlags.Ephemeral,
       });
       return;

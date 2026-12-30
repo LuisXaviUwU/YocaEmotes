@@ -14,6 +14,7 @@ import {
   getAvailableEmotesForGuild,
   getEmojiCdnUrl,
   getGuildConfig,
+  getSticker,
   listPacks,
 } from '../db.js';
 
@@ -26,6 +27,16 @@ export function hasManageExpressions(member) {
     member?.permissions?.has(PermissionFlagsBits.ManageGuild) ||
     member?.permissions?.has(PermissionFlagsBits.Administrator),
   );
+}
+
+export function canManageAsset(interaction, originGuildId, uploadedBy) {
+  const botOwnerId = process.env.BOT_OWNER_ID?.trim();
+  if (botOwnerId && interaction.user.id === botOwnerId) return true;
+  if (uploadedBy && uploadedBy === interaction.user.id) return true;
+  if (originGuildId && originGuildId === interaction.guildId && hasManageExpressions(interaction.member)) {
+    return true;
+  }
+  return false;
 }
 
 export function buildReactMenuPayload(guildId, userId, channelId, messageId, page = 1) {
@@ -225,6 +236,14 @@ export function extractImageUrlFromMessage(message) {
 }
 
 export async function saveStickerFromUrl(interaction, { name, sourceUrl, ephemeralSuccess = false }) {
+  const existing = getSticker(name);
+  if (existing && !canManageAsset(interaction, existing.guild_id, existing.uploaded_by)) {
+    await interaction.editReply(
+      `❌ Ya existe un sticker llamado \`[${name}]\` creado en otro servidor/por otro usuario. Elige otro nombre.`,
+    );
+    return;
+  }
+
   const guildCfg = getGuildConfig(interaction.guildId);
   let storageMsg = null;
 

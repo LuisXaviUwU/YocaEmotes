@@ -4,7 +4,7 @@ import {
   getAvailableEmotesForGuild,
   getGuildConfig,
   getSticker,
-  getWebhookMessage,
+  getWebhookMessageAsync,
   incrementEmoteUsage,
   incrementStickerUsage,
   isChannelOrMemberBlocked,
@@ -17,7 +17,8 @@ import { sendViaChannelWebhook } from '../services/webhookSender.js';
 const SEGMENT_REGEX = /(```[\s\S]*?```|`[^`]*`|<a?:[a-zA-Z0-9_]+:\d+>|https?:\/\/\S+)/g;
 const EXACT_ALIAS_REGEX = /:{1,2}([\p{L}\p{N}_]{2,32}):{1,2}/gu;
 const SPACED_ALIAS_REGEX = /(^|\s):(?:\s+([\p{L}\p{N}_]{2,32})\s*:|([\p{L}\p{N}_]{2,32})\s+:)/gu;
-const OPEN_ALIAS_REGEX = /(^|\s):\s*([\p{L}\p{N}_]{2,32})(?=$|[\s.,!?)\]])/gu;
+const OPEN_ALIAS_REGEX = /(^|\s):([\p{L}\p{N}_]{2,32})(?=$|[\s.,!?)\]])/gu;
+const STANDALONE_SPACED_ALIAS_REGEX = /^\s*:\s+([\p{L}\p{N}_]{2,32})\s*$/u;
 const STICKER_REGEX = /\[\s*([\p{L}\p{N}_]{2,32})\s*\]/gu;
 const QUICK_REACT_REGEX = /^([+-])\s*:\s*([\p{L}\p{N}_]{2,32})\s*:?$/u;
 const MSG_LINK_REGEX = /https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)/g;
@@ -52,6 +53,16 @@ function findEmote(rawAlias, availableEmotes, normalizedIndex) {
 export function replaceEmoteAliases(content, availableEmotes) {
   let replaced = false;
   const normalizedIndex = buildNormalizedIndex(availableEmotes);
+
+  const standaloneMatch = content.match(STANDALONE_SPACED_ALIAS_REGEX);
+  if (standaloneMatch) {
+    const emote = findEmote(standaloneMatch[1], availableEmotes, normalizedIndex);
+    if (emote) {
+      incrementEmoteUsage(emote.emoji_id);
+      return { text: formatEmojiTag(emote), replaced: true };
+    }
+  }
+
   const segments = content.split(SEGMENT_REGEX);
 
   const rebuilt = segments
@@ -100,16 +111,18 @@ function extractStickerTokens(content, maxStickers = 4) {
   const cleaned = segments
     .map((segment, index) => {
       if (index % 2 === 1) return segment;
-      return segment.replace(STICKER_REGEX, (fullMatch, name) => {
+      let removedAny = false;
+      const next = segment.replace(STICKER_REGEX, (fullMatch, name) => {
         if (matchedStickers.length >= maxStickers) return fullMatch;
         const found = getSticker(name) ?? getSticker(stripAccents(name));
         if (!found) return fullMatch;
         matchedStickers.push(found);
+        removedAny = true;
         return '';
       });
+      return removedAny ? next.replace(/[ \t]{2,}/g, ' ') : next;
     })
     .join('')
-    .replace(/\s{2,}/g, ' ')
     .trim();
 
   return { text: cleaned, stickers: matchedStickers };
@@ -144,7 +157,7 @@ async function buildReplyEmbed(message) {
   if (!message.reference?.messageId) return null;
   try {
     const target = await message.fetchReference();
-    const webhookRecord = getWebhookMessage(target.id);
+    const webhookRecord = await getWebhookMessageAsync(target.id);
     const authorLabel = webhookRecord
       ? `<@${webhookRecord.author_id}>`
       : target.author.toString();
@@ -176,15 +189,21 @@ async function buildMessageLinkEmbeds(message) {
     try {
       const channel = await message.guild.channels.fetch(channelId).catch(() => null);
       if (!channel?.isTextBased()) continue;
-      const perms = message.guild.members.me?.permissionsIn(channel);
-      if (!perms?.has(PermissionFlagsBits.ViewChannel) || !perms?.has(PermissionFlagsBits.ReadMessageHistory)) {
+      const botPerms = message.guild.members.me?.permissionsIn(channel);
+      const userPerms = message.member?.permissionsIn(channel);
+      if (
+        !botPerms?.has(PermissionFlagsBits.ViewChannel) ||
+        !botPerms?.has(PermissionFlagsBits.ReadMessageHistory) ||
+        !userPerms?.has(PermissionFlagsBits.ViewChannel) ||
+        !userPerms?.has(PermissionFlagsBits.ReadMessageHistory)
+      ) {
         continue;
       }
 
       const target = await channel.messages.fetch(messageId).catch(() => null);
       if (!target) continue;
 
-      const webhookRecord = getWebhookMessage(target.id);
+      const webhookRecord = await getWebhookMessageAsync(target.id);
       const authorName = webhookRecord ? `<@${webhookRecord.author_id}>` : target.author.tag;
       const embed = new EmbedBuilder()
         .setColor(0x5865f2)
@@ -218,7 +237,7 @@ async function maybeNotifyRepliedAuthor(message) {
   const config = getGuildConfig(message.guild.id);
   if (!config.notify_replies) return;
 
-  const record = getWebhookMessage(message.reference.messageId);
+  const record = await getWebhookMessageAsync(message.reference.messageId);
   if (!record || record.author_id === message.author.id) return;
   if (message.mentions.users.has(record.author_id)) return;
 
@@ -370,7 +389,7 @@ async function processMessageForReplacement(message, { isEdit = false } = {}) {
     messageUrl: `https://discord.com/channels/${message.guild.id}/${message.channel.id}/${sent.id}`,
   });
 
-  if (perms.has(PermissionFlagsBits.ManageMessages) && message.deletable) {
+  if (extraLinks.length === 0 && perms.has(PermissionFlagsBits.ManageMessages) && message.deletable) {
     await message.delete().catch(() => {});
   }
 }

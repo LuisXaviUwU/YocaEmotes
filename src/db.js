@@ -345,11 +345,12 @@ export function getEmoteByName(name) {
   return null;
 }
 
-export function getAllEmotes(includeShared = false) {
+export function getAllEmotes(includeSharedGuildId = null) {
   const list = Array.from(emotesCache.values());
-  if (includeShared) {
-    for (const map of sharedGuildEmojisCache.values()) {
-      for (const emote of map.values()) {
+  if (includeSharedGuildId) {
+    const guildMap = sharedGuildEmojisCache.get(includeSharedGuildId);
+    if (guildMap) {
+      for (const emote of guildMap.values()) {
         list.push(emote);
       }
     }
@@ -507,10 +508,20 @@ export function getAvailableEmotesForGuild(guildId, userId = null) {
   const map = new Map();
 
   if (entry.use_global_emotes) {
-    // 1. Shared emojis from other guilds the bot is in
-    for (const guildMap of sharedGuildEmojisCache.values()) {
-      for (const emote of guildMap.values()) {
-        map.set(emote.name.toLowerCase(), emote);
+    // 1. Only include this guild's own emojis (never leak other servers' emojis unless explicitly enabled)
+    const allowCrossGuild = process.env.ALLOW_CROSS_GUILD_EMOJIS === 'true';
+    if (allowCrossGuild) {
+      for (const guildMap of sharedGuildEmojisCache.values()) {
+        for (const emote of guildMap.values()) {
+          map.set(emote.name.toLowerCase(), emote);
+        }
+      }
+    } else {
+      const ownGuildMap = sharedGuildEmojisCache.get(guildId);
+      if (ownGuildMap) {
+        for (const emote of ownGuildMap.values()) {
+          map.set(emote.name.toLowerCase(), emote);
+        }
       }
     }
     // 2. Bot's Application Emojis
@@ -664,6 +675,22 @@ export function saveWebhookMessage({ messageId, authorId, channelId, guildId }) 
 
 export function getWebhookMessage(messageId) {
   return webhookMessagesCache.get(messageId) ?? null;
+}
+
+export async function getWebhookMessageAsync(messageId) {
+  const cached = webhookMessagesCache.get(messageId);
+  if (cached) return cached;
+  if (!firestore) return null;
+
+  try {
+    const doc = await firestore.collection('webhook_messages').doc(messageId).get();
+    if (!doc.exists) return null;
+    const data = doc.data();
+    webhookMessagesCache.set(messageId, data);
+    return data;
+  } catch {
+    return null;
+  }
 }
 
 export function deleteWebhookMessageRecord(messageId) {

@@ -24,6 +24,7 @@ import {
 import {
   NAME_REGEX,
   buildEmoteListPayload,
+  canManageAsset,
   hasManageExpressions,
   stealEmojisFromText,
 } from './helpers.js';
@@ -58,7 +59,7 @@ export async function handleEmoteCommand(interaction) {
 
   if (sub === 'buscar') {
     const query = interaction.options.getString('consulta', true).trim().toLowerCase();
-    const matches = getAllEmotes(true)
+    const matches = getAllEmotes(interaction.guildId)
       .filter((e) => e.name.toLowerCase().includes(query) || e.pack.toLowerCase().includes(query))
       .slice(0, 20);
 
@@ -123,10 +124,26 @@ export async function handleEmoteCommand(interaction) {
       return;
     }
 
+    if (newPack && !NAME_REGEX.test(newPack)) {
+      await interaction.reply({
+        content: 'El nombre del pack debe tener entre 2 y 32 caracteres (solo letras, números y `_`).',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
     const emote = getEmoteByName(currentName);
     if (!emote || emote.is_shared_guild_emoji) {
       await interaction.reply({
         content: `No existe un Application Emoji llamado \`${currentName}\`.`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (!canManageAsset(interaction, emote.origin_guild_id, emote.uploaded_by)) {
+      await interaction.reply({
+        content: 'Solo quien subió este emote o un administrador del servidor donde se creó puede editarlo.',
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -155,6 +172,14 @@ export async function handleEmoteCommand(interaction) {
     const rawEmojis = interaction.options.getString('emojis', true);
     const customName = interaction.options.getString('nombre')?.trim() ?? null;
     const pack = (interaction.options.getString('pack') ?? 'yocapi_pr').trim().toLowerCase();
+
+    if (!NAME_REGEX.test(pack)) {
+      await interaction.reply({
+        content: 'El nombre del pack debe tener entre 2 y 32 caracteres (solo letras, números y `_`).',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
 
     if (customName && !NAME_REGEX.test(customName)) {
       await interaction.reply({
@@ -192,9 +217,9 @@ export async function handleEmoteCommand(interaction) {
     const rawName = interaction.options.getString('nombre', true).trim();
     const pack = (interaction.options.getString('pack') ?? 'yocapi_pr').trim().toLowerCase();
 
-    if (!NAME_REGEX.test(rawName)) {
+    if (!NAME_REGEX.test(rawName) || !NAME_REGEX.test(pack)) {
       await interaction.reply({
-        content: 'El nombre debe tener entre 2 y 32 caracteres (solo letras, números y guion bajo `_`).',
+        content: 'El nombre y el pack deben tener entre 2 y 32 caracteres (solo letras, números y guion bajo `_`).',
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -293,6 +318,14 @@ export async function handleEmoteCommand(interaction) {
     if (!emote || emote.is_shared_guild_emoji) {
       await interaction.reply({
         content: `No existe un Application Emoji llamado \`${name}\` (los emojis de servidores compartidos se gestionan desde su servidor).`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (!canManageAsset(interaction, emote.origin_guild_id, emote.uploaded_by)) {
+      await interaction.reply({
+        content: 'Solo quien subió este emote o un administrador del servidor donde se creó puede eliminarlo.',
         flags: MessageFlags.Ephemeral,
       });
       return;

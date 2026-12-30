@@ -33,10 +33,18 @@ if (!token) {
   process.exit(1);
 }
 
-// Servidor HTTP ligero para Render (catálogo web en / + healthcheck en /health)
+// Servidor HTTP ligero para Render (catálogo web en /, /admin + healthcheck en /health)
 const port = process.env.PORT;
 if (port) {
-  const server = http.createServer(handleHttpRequest);
+  const server = http.createServer((req, res) => {
+    handleHttpRequest(req, res, client).catch((err) => {
+      console.error('[YocaEmotes/HTTP] Error:', err);
+      if (!res.headersSent) {
+        res.writeHead(500);
+        res.end('Internal Error');
+      }
+    });
+  });
 
   server.listen(port, () => {
     console.log(`[YocaEmotes] Servidor HTTP escuchando en puerto ${port} (Render ready)`);
