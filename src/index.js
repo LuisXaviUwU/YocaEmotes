@@ -178,5 +178,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 });
 
+client.on(Events.Error, (err) => {
+  console.error('[YocaEmotes] Error del cliente Discord:', err?.message ?? err);
+});
+
+async function loginWithBackoff(attempt = 1) {
+  try {
+    await client.login(token);
+  } catch (err) {
+    const delaySec = Math.min(300, 30 * attempt);
+    console.error(
+      `[YocaEmotes] Fallo al conectar a Discord (${err?.message ?? err}). Reintentando en ${delaySec}s...`,
+    );
+    setTimeout(() => loginWithBackoff(attempt + 1), delaySec * 1000);
+  }
+}
+
 await initDatabase();
-client.login(token);
+loginWithBackoff();
