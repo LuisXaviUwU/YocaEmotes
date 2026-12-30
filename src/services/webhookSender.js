@@ -2,6 +2,7 @@ import { WebhookClient, PermissionFlagsBits } from 'discord.js';
 import { deleteSavedWebhook, getSavedWebhook, saveWebhook } from '../db.js';
 
 const WEBHOOK_NAME = 'YocaEmotes';
+const webhookLimitWarnedAt = new Map(); // channel_id -> timestamp
 
 /**
  * Gets or creates a single reusable webhook for a text/thread-parent channel.
@@ -30,13 +31,29 @@ export async function getOrCreateChannelWebhook(channel) {
     return new WebhookClient({ id: own.id, token: own.token });
   }
 
-  const created = await targetChannel.createWebhook({
-    name: WEBHOOK_NAME,
-    reason: 'YocaEmotes: Webhook reutilizable para envío de emojis sin ocupar slots',
-  });
+  try {
+    const created = await targetChannel.createWebhook({
+      name: WEBHOOK_NAME,
+      reason: 'YocaEmotes: Webhook reutilizable para envío de emojis sin ocupar slots',
+    });
 
-  saveWebhook(targetChannel.id, created.id, created.token);
-  return new WebhookClient({ id: created.id, token: created.token });
+    saveWebhook(targetChannel.id, created.id, created.token);
+    return new WebhookClient({ id: created.id, token: created.token });
+  } catch (err) {
+    if (err?.code === 30007) {
+      const lastWarned = webhookLimitWarnedAt.get(targetChannel.id) || 0;
+      if (Date.now() - lastWarned > 10 * 60 * 1000) {
+        webhookLimitWarnedAt.set(targetChannel.id, Date.now());
+        console.warn(`[YocaEmotes] Canal #${targetChannel.name} (${targetChannel.id}) alcanzó el límite de 15 webhooks.`);
+        channel
+          .send('⚠️ Este canal ya alcanzó el límite de **15 webhooks** de Discord. Borra un webhook sin uso en Ajustes del canal → Integraciones para que **YocaEmotes** pueda funcionar aquí.')
+          .then((msg) => setTimeout(() => msg.delete().catch(() => {}), 15_000))
+          .catch(() => {});
+      }
+      return null;
+    }
+    throw err;
+  }
 }
 
 /**

@@ -19,7 +19,7 @@ const EXACT_ALIAS_REGEX = /:{1,2}([\p{L}\p{N}_]{2,32}):{1,2}/gu;
 const SPACED_ALIAS_REGEX = /(^|\s):(?:\s+([\p{L}\p{N}_]{2,32})\s*:|([\p{L}\p{N}_]{2,32})\s+:)/gu;
 const OPEN_ALIAS_REGEX = /(^|\s):\s*([\p{L}\p{N}_]{2,32})(?=$|[\s.,!?)\]])/gu;
 const STICKER_REGEX = /\[\s*([\p{L}\p{N}_]{2,32})\s*\]/gu;
-const QUICK_REACT_REGEX = /^\+\s*:\s*([\p{L}\p{N}_]{2,32})\s*:?$/u;
+const QUICK_REACT_REGEX = /^([+-])\s*:\s*([\p{L}\p{N}_]{2,32})\s*:?$/u;
 const MSG_LINK_REGEX = /https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)/g;
 
 function stripAccents(str) {
@@ -247,11 +247,12 @@ async function processMessageForReplacement(message, { isEdit = false } = {}) {
     return;
   }
 
-  // Quick reaction shortcut: reply with "+:emote" or send "+:emote" to react to the previous message
+  // Quick reaction shortcut: "+:emote" adds reaction, "-:emote" removes bot's reaction
   const quickReactMatch = !isEdit ? message.content.trim().match(QUICK_REACT_REGEX) : null;
   if (quickReactMatch) {
+    const [, op, alias] = quickReactMatch;
     const available = getAvailableEmotesForGuild(message.guild.id, message.author.id);
-    const emote = findEmote(quickReactMatch[1], available, buildNormalizedIndex(available));
+    const emote = findEmote(alias, available, buildNormalizedIndex(available));
     if (emote) {
       let targetMsg = null;
       if (message.reference?.messageId) {
@@ -262,8 +263,13 @@ async function processMessageForReplacement(message, { isEdit = false } = {}) {
       }
 
       if (targetMsg) {
-        incrementEmoteUsage(emote.emoji_id);
-        await targetMsg.react(formatEmojiTag(emote)).catch(() => {});
+        if (op === '+') {
+          incrementEmoteUsage(emote.emoji_id);
+          await targetMsg.react(formatEmojiTag(emote)).catch(() => {});
+        } else {
+          const reaction = targetMsg.reactions.cache.get(emote.emoji_id);
+          await reaction?.users.remove(message.client.user.id).catch(() => {});
+        }
         const botPerms = message.guild.members.me?.permissionsIn(message.channel);
         if (botPerms?.has(PermissionFlagsBits.ManageMessages) && message.deletable) {
           await message.delete().catch(() => {});

@@ -280,6 +280,27 @@ export function addEmote({ emojiId, name, animated, pack = 'general', uploadedBy
   }
 }
 
+export function updateEmote(emojiId, { name, pack }) {
+  const existing = emotesCache.get(emojiId);
+  if (!existing) return null;
+
+  if (name !== undefined) existing.name = name;
+  if (pack !== undefined) existing.pack = pack.toLowerCase();
+
+  if (firestore) {
+    firestore
+      .collection('emotes')
+      .doc(emojiId)
+      .update({
+        name: existing.name,
+        pack: existing.pack,
+      })
+      .catch((err) => console.error('[YocaEmotes/Firebase] Error actualizando emote:', err));
+  }
+
+  return existing;
+}
+
 export function removeEmoteById(emojiId) {
   emotesCache.delete(emojiId);
 
@@ -656,12 +677,32 @@ export function deleteWebhookMessageRecord(messageId) {
   }
 }
 
-export function pruneOldWebhookMessages(maxAgeMs = 14 * 24 * 60 * 60 * 1000) {
+export async function pruneOldWebhookMessages(maxAgeMs = 14 * 24 * 60 * 60 * 1000) {
   const cutoff = Date.now() - maxAgeMs;
   for (const [id, msg] of webhookMessagesCache.entries()) {
     if (msg.created_at < cutoff) {
       webhookMessagesCache.delete(id);
     }
+  }
+
+  if (!firestore) return;
+  try {
+    const oldSnap = await firestore
+      .collection('webhook_messages')
+      .where('created_at', '<', cutoff)
+      .limit(100)
+      .get();
+
+    if (!oldSnap.empty) {
+      const batch = firestore.batch();
+      for (const doc of oldSnap.docs) {
+        batch.delete(doc.ref);
+      }
+      await batch.commit();
+      console.log(`[YocaEmotes/Firebase] Limpiados ${oldSnap.size} registros antiguos de webhook_messages.`);
+    }
+  } catch (err) {
+    console.warn('[YocaEmotes/Firebase] Error limpiando webhook_messages:', err.message);
   }
 }
 

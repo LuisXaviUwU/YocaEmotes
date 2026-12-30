@@ -7,13 +7,16 @@ function getCatalogData() {
     pack: e.pack,
     animated: Boolean(e.animated),
     usage: e.usage_count || 0,
+    createdAt: e.created_at || 0,
     url: getEmojiCdnUrl(e, 128),
+    largeUrl: getEmojiCdnUrl(e, 256),
   }));
 
   const stickers = getAllStickers().map((s) => ({
     name: s.name,
     url: s.url,
     usage: s.usage_count || 0,
+    createdAt: s.created_at || 0,
   }));
 
   const packs = listPacks();
@@ -62,8 +65,8 @@ const CATALOG_HTML = `<!DOCTYPE html>
       align-items: center;
       justify-content: space-between;
     }
-    .tabs { display: flex; gap: 8px; }
-    .tab, .pack-btn {
+    .tabs, .right-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .tab, .pack-btn, select {
       background: var(--card);
       color: var(--text);
       border: 1px solid var(--border);
@@ -79,9 +82,7 @@ const CATALOG_HTML = `<!DOCTYPE html>
       font-weight: 600;
     }
     #search {
-      flex: 1;
-      min-width: 220px;
-      max-width: 340px;
+      min-width: 210px;
       padding: 9px 12px;
       border-radius: 8px;
       border: 1px solid var(--border);
@@ -105,10 +106,11 @@ const CATALOG_HTML = `<!DOCTYPE html>
     }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(125px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
       gap: 12px;
     }
     .item {
+      position: relative;
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 10px;
@@ -121,6 +123,21 @@ const CATALOG_HTML = `<!DOCTYPE html>
       background: var(--card-hover);
       transform: translateY(-2px);
     }
+    .zoom-btn {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      background: rgba(0,0,0,.45);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 0.72rem;
+      padding: 2px 6px;
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity .15s;
+    }
+    .item:hover .zoom-btn { opacity: 1; }
     .item img {
       width: 56px;
       height: 56px;
@@ -144,6 +161,48 @@ const CATALOG_HTML = `<!DOCTYPE html>
       color: var(--muted);
       padding: 40px 12px;
     }
+    #modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    #modal.open { display: flex; }
+    .modal-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      max-width: 340px;
+      width: 100%;
+      text-align: center;
+    }
+    .modal-card img {
+      max-width: 220px;
+      max-height: 220px;
+      object-fit: contain;
+      margin-bottom: 12px;
+    }
+    .modal-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      margin-top: 14px;
+    }
+    .btn {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 14px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .btn.secondary { background: var(--card-hover); border: 1px solid var(--border); }
     #toast {
       position: fixed;
       bottom: 22px;
@@ -159,6 +218,7 @@ const CATALOG_HTML = `<!DOCTYPE html>
       pointer-events: none;
       transition: opacity .2s;
       box-shadow: 0 6px 20px rgba(0,0,0,.4);
+      z-index: 60;
     }
     #toast.show { opacity: 1; }
   </style>
@@ -174,7 +234,14 @@ const CATALOG_HTML = `<!DOCTYPE html>
       <button class="tab active" data-tab="emotes">Emotes (<span id="emote-count">0</span>)</button>
       <button class="tab" data-tab="stickers">Stickers (<span id="sticker-count">0</span>)</button>
     </div>
-    <input id="search" type="search" placeholder="Buscar por nombre o pack..." />
+    <div class="right-controls">
+      <select id="sort">
+        <option value="top">Más usados</option>
+        <option value="recent">Más recientes</option>
+        <option value="az">Nombre (A-Z)</option>
+      </select>
+      <input id="search" type="search" placeholder="Buscar por nombre o pack..." />
+    </div>
   </div>
 
   <div class="packs" id="packs"></div>
@@ -183,12 +250,25 @@ const CATALOG_HTML = `<!DOCTYPE html>
     <div class="empty" id="empty" style="display:none;">No se encontraron resultados.</div>
   </main>
 
+  <div id="modal" onclick="if (event.target === this) closeModal()">
+    <div class="modal-card">
+      <img id="modal-img" src="" alt="" />
+      <div id="modal-title" style="font-weight:700;font-size:1.05rem;"></div>
+      <div id="modal-meta" class="meta" style="margin-top:4px;"></div>
+      <div class="modal-actions">
+        <button class="btn" id="modal-copy">Copiar código</button>
+        <button class="btn secondary" onclick="closeModal()">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast">Copiado</div>
 
   <script>
     let data = { emotes: [], stickers: [], packs: [] };
     let activeTab = 'emotes';
     let activePack = 'all';
+    let sortMode = 'top';
     let query = '';
     let toastTimer;
 
@@ -203,6 +283,27 @@ const CATALOG_HTML = `<!DOCTYPE html>
     function copyText(text) {
       navigator.clipboard?.writeText(text).then(() => showToast('Copiado: ' + text)).catch(() => {
         prompt('Copia este código:', text);
+      });
+    }
+
+    function openPreview(event, url, code, meta) {
+      event.stopPropagation();
+      document.getElementById('modal-img').src = url;
+      document.getElementById('modal-title').textContent = code;
+      document.getElementById('modal-meta').textContent = meta;
+      document.getElementById('modal-copy').onclick = () => copyText(code);
+      document.getElementById('modal').classList.add('open');
+    }
+
+    function closeModal() {
+      document.getElementById('modal').classList.remove('open');
+    }
+
+    function sortItems(items) {
+      return [...items].sort((a, b) => {
+        if (sortMode === 'top') return (b.usage - a.usage) || a.name.localeCompare(b.name);
+        if (sortMode === 'recent') return (b.createdAt - a.createdAt) || a.name.localeCompare(b.name);
+        return a.name.localeCompare(b.name);
       });
     }
 
@@ -226,26 +327,32 @@ const CATALOG_HTML = `<!DOCTYPE html>
 
       let items = [];
       if (activeTab === 'emotes') {
-        items = data.emotes.filter(e =>
+        items = sortItems(data.emotes.filter(e =>
           (activePack === 'all' || e.pack === activePack) &&
           (!q || e.name.toLowerCase().includes(q) || e.pack.toLowerCase().includes(q))
-        );
-        grid.innerHTML = items.map(e =>
-          '<div class="item" onclick="copyText(\\':' + e.name + ':\\')">' +
+        ));
+        grid.innerHTML = items.map(e => {
+          const code = ':' + e.name + ':';
+          const meta = e.pack + (e.usage ? ' • ' + e.usage + ' usos' : '');
+          return '<div class="item" onclick="copyText(\\'' + code + '\\')">' +
+            '<button class="zoom-btn" onclick="openPreview(event, \\'' + e.largeUrl + '\\', \\'' + code + '\\', \\'' + meta + '\\')">🔍</button>' +
             '<img src="' + e.url + '" alt="' + e.name + '" loading="lazy" />' +
-            '<div class="name">:' + e.name + ':</div>' +
-            '<div class="meta">' + e.pack + (e.usage ? ' • ' + e.usage + ' usos' : '') + '</div>' +
-          '</div>'
-        ).join('');
+            '<div class="name">' + code + '</div>' +
+            '<div class="meta">' + meta + '</div>' +
+          '</div>';
+        }).join('');
       } else {
-        items = data.stickers.filter(s => !q || s.name.toLowerCase().includes(q));
-        grid.innerHTML = items.map(s =>
-          '<div class="item sticker" onclick="copyText(\\'[' + s.name + ']\\')">' +
+        items = sortItems(data.stickers.filter(s => !q || s.name.toLowerCase().includes(q)));
+        grid.innerHTML = items.map(s => {
+          const code = '[' + s.name + ']';
+          const meta = s.usage ? s.usage + ' usos' : 'Sticker';
+          return '<div class="item sticker" onclick="copyText(\\'' + code + '\\')">' +
+            '<button class="zoom-btn" onclick="openPreview(event, \\'' + s.url + '\\', \\'' + code + '\\', \\'' + meta + '\\')">🔍</button>' +
             '<img src="' + s.url + '" alt="' + s.name + '" loading="lazy" />' +
-            '<div class="name">[' + s.name + ']</div>' +
-            '<div class="meta">' + (s.usage ? s.usage + ' usos' : 'Sticker') + '</div>' +
-          '</div>'
-        ).join('');
+            '<div class="name">' + code + '</div>' +
+            '<div class="meta">' + meta + '</div>' +
+          '</div>';
+        }).join('');
       }
       empty.style.display = items.length ? 'none' : 'block';
     }
@@ -258,6 +365,11 @@ const CATALOG_HTML = `<!DOCTYPE html>
         renderPacks();
         renderGrid();
       };
+    });
+
+    document.getElementById('sort').addEventListener('change', (e) => {
+      sortMode = e.target.value;
+      renderGrid();
     });
 
     document.getElementById('search').addEventListener('input', (e) => {
