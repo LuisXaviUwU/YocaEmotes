@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  addEmote,
   getAllEmotes,
   getAllStickers,
   getEmoteById,
@@ -35,14 +36,14 @@ function getCatalogData() {
   return { emotes, stickers, packs };
 }
 
-function readJsonBody(req, maxBytes = 16 * 1024) {
+function readJsonBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > maxBytes) {
-        reject(new Error('Body too large'));
+        reject(new Error('El archivo o petición supera el tamaño máximo permitido.'));
         req.destroy();
         return;
       }
@@ -52,7 +53,7 @@ function readJsonBody(req, maxBytes = 16 * 1024) {
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
       } catch {
-        reject(new Error('Invalid JSON'));
+        reject(new Error('JSON inválido.'));
       }
     });
     req.on('error', reject);
@@ -479,23 +480,35 @@ const ADMIN_HTML = `<!DOCTYPE html>
     :root { --bg:#111214; --card:#1e1f22; --accent:#5865f2; --danger:#da373c; --text:#f2f3f5; --muted:#949ba4; --border:#313338; }
     * { box-sizing: border-box; }
     body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); padding:20px; }
-    .wrap { max-width:980px; margin:0 auto; }
+    .wrap { max-width:1020px; margin:0 auto; }
     h1 { margin:0 0 6px; }
     .muted { color:var(--muted); font-size:0.9rem; }
     .box { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; margin-top:16px; }
-    input, button { padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:#16171a; color:var(--text); font-size:0.9rem; }
+    input, select, button { padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:#16171a; color:var(--text); font-size:0.9rem; }
     button { background:var(--accent); border-color:var(--accent); cursor:pointer; font-weight:600; }
+    button.secondary { background:#2b2d31; border-color:var(--border); }
     button.danger { background:var(--danger); border-color:var(--danger); }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:12px; }
+    .bulk-bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; background:#16171a; border:1px solid var(--border); padding:10px 12px; border-radius:8px; margin-bottom:12px; }
+    .dropzone { border:2px dashed var(--border); border-radius:10px; padding:22px; text-align:center; background:#16171a; cursor:pointer; transition:border-color .15s; }
+    .dropzone.drag { border-color:var(--accent); }
     .row { display:flex; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid var(--border); flex-wrap:wrap; }
     .row img { width:36px; height:36px; object-fit:contain; }
-    .row input { width:150px; }
+    .row input[type="text"], .row input:not([type]) { width:150px; }
+    .row input[type="checkbox"] { width:18px; height:18px; cursor:pointer; }
     a { color:#99aab5; }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <h1>Panel Admin — YocaEmotes</h1>
-    <p class="muted">Reorganiza packs, renombra emotes o elimina emotes/stickers • <a href="/">Volver al catálogo</a></p>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h1>Panel Admin — YocaEmotes</h1>
+        <p class="muted">Gestión en lote, subida múltiple y respaldo • <a href="/">Volver al catálogo</a></p>
+      </div>
+      <button class="secondary" id="export-btn" style="display:none;">⬇️ Exportar respaldo JSON</button>
+    </div>
 
     <div class="box" id="login-box">
       <p>Ingresa tu <code>ADMIN_PASSWORD</code> configurado en Render:</p>
@@ -508,15 +521,50 @@ const ADMIN_HTML = `<!DOCTYPE html>
 
     <div id="panel" style="display:none;">
       <div class="box">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-          <h2 style="margin:0;">Emotes</h2>
-          <input id="filter" type="search" placeholder="Filtrar..." />
+        <h2 style="margin:0 0 8px;">Subida múltiple de Emotes (máx. 256 KB c/u)</h2>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+          <label class="muted">Pack destino:</label>
+          <input id="upload-pack" value="yocapi_pr" placeholder="yocapi_pr" style="width:160px;" />
         </div>
+        <div class="dropzone" id="dropzone">
+          Arrastra aquí varias imágenes/GIFs o haz clic para seleccionar (el nombre del archivo será el alias)
+          <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none;" />
+        </div>
+        <p id="upload-status" class="muted" style="margin:10px 0 0;"></p>
+      </div>
+
+      <div class="box">
+        <div class="toolbar">
+          <h2 style="margin:0;">Emotes (<span id="e-count">0</span>)</h2>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <select id="pack-filter"><option value="all">Todos los packs</option></select>
+            <input id="filter" type="search" placeholder="Filtrar..." />
+          </div>
+        </div>
+
+        <div class="bulk-bar">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="select-all-emotes" /> Seleccionar visibles
+          </label>
+          <span class="muted" id="selected-emote-count">0 seleccionados</span>
+          <input id="bulk-pack" placeholder="Pack destino..." style="width:150px;" />
+          <button id="bulk-move-btn">Mover al pack</button>
+          <button class="danger" id="bulk-del-emotes-btn">Eliminar seleccionados</button>
+        </div>
+
         <div id="emotes-list"></div>
       </div>
 
       <div class="box">
-        <h2 style="margin:0 0 8px;">Stickers</h2>
+        <div class="toolbar">
+          <h2 style="margin:0;">Stickers (<span id="s-count">0</span>)</h2>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="select-all-stickers" /> Seleccionar todos
+            </label>
+            <button class="danger" id="bulk-del-stickers-btn">Eliminar seleccionados</button>
+          </div>
+        </div>
         <div id="stickers-list"></div>
       </div>
     </div>
@@ -524,7 +572,9 @@ const ADMIN_HTML = `<!DOCTYPE html>
 
   <script>
     let password = sessionStorage.getItem('yoca_admin_pwd') || '';
-    let catalog = { emotes: [], stickers: [] };
+    let catalog = { emotes: [], stickers: [], packs: [] };
+    const selectedEmotes = new Set();
+    const selectedStickers = new Set();
 
     function esc(str) {
       return String(str ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -541,19 +591,48 @@ const ADMIN_HTML = `<!DOCTYPE html>
       return json;
     }
 
+    function updateCounters() {
+      document.getElementById('selected-emote-count').textContent = selectedEmotes.size + ' seleccionados';
+    }
+
     async function loadPanel() {
       const res = await fetch('/api/catalog');
       catalog = await res.json();
+      selectedEmotes.clear();
+      selectedStickers.clear();
+      renderPackFilter();
       renderPanel();
     }
 
-    function renderPanel() {
+    function renderPackFilter() {
+      const sel = document.getElementById('pack-filter');
+      const current = sel.value || 'all';
+      sel.innerHTML = '<option value="all">Todos los packs</option>' +
+        catalog.packs.map(p => '<option value="' + esc(p.pack) + '">' + esc(p.pack) + ' (' + p.count + ')</option>').join('');
+      if ([...sel.options].some(o => o.value === current)) sel.value = current;
+    }
+
+    function getFilteredEmotes() {
       const q = (document.getElementById('filter').value || '').toLowerCase();
+      const pack = document.getElementById('pack-filter').value || 'all';
+      return catalog.emotes.filter(e =>
+        (pack === 'all' || e.pack === pack) &&
+        (!q || e.name.toLowerCase().includes(q) || e.pack.toLowerCase().includes(q))
+      );
+    }
+
+    function renderPanel() {
+      document.getElementById('e-count').textContent = catalog.emotes.length;
+      document.getElementById('s-count').textContent = catalog.stickers.length;
+      document.getElementById('select-all-emotes').checked = false;
+      document.getElementById('select-all-stickers').checked = false;
+
       const emotesDiv = document.getElementById('emotes-list');
-      const filtered = catalog.emotes.filter(e => !q || e.name.toLowerCase().includes(q) || e.pack.toLowerCase().includes(q));
+      const filtered = getFilteredEmotes();
 
       emotesDiv.innerHTML = filtered.map(e =>
         '<div class="row" data-id="' + esc(e.id) + '">' +
+          '<input type="checkbox" class="e-chk" ' + (selectedEmotes.has(e.id) ? 'checked' : '') + ' />' +
           '<img src="' + esc(e.url) + '" alt="" />' +
           '<input class="e-name" value="' + esc(e.name) + '" placeholder="Nombre" />' +
           '<input class="e-pack" value="' + esc(e.pack) + '" placeholder="Pack" />' +
@@ -564,6 +643,11 @@ const ADMIN_HTML = `<!DOCTYPE html>
 
       emotesDiv.querySelectorAll('.row').forEach(row => {
         const id = row.dataset.id;
+        row.querySelector('.e-chk').onchange = (ev) => {
+          if (ev.target.checked) selectedEmotes.add(id);
+          else selectedEmotes.delete(id);
+          updateCounters();
+        };
         row.querySelector('.save-btn').onclick = async () => {
           const name = row.querySelector('.e-name').value.trim();
           const pack = row.querySelector('.e-pack').value.trim();
@@ -584,6 +668,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
       const stkDiv = document.getElementById('stickers-list');
       stkDiv.innerHTML = catalog.stickers.map(s =>
         '<div class="row" data-name="' + esc(s.name) + '">' +
+          '<input type="checkbox" class="s-chk" ' + (selectedStickers.has(s.name) ? 'checked' : '') + ' />' +
           '<img src="' + esc(s.url) + '" alt="" />' +
           '<strong style="min-width:140px;">[' + esc(s.name) + ']</strong>' +
           '<button class="danger del-stk-btn">Eliminar</button>' +
@@ -591,15 +676,133 @@ const ADMIN_HTML = `<!DOCTYPE html>
       ).join('') || '<p class="muted">Sin stickers.</p>';
 
       stkDiv.querySelectorAll('.row').forEach(row => {
+        const name = row.dataset.name;
+        row.querySelector('.s-chk').onchange = (ev) => {
+          if (ev.target.checked) selectedStickers.add(name);
+          else selectedStickers.delete(name);
+        };
         row.querySelector('.del-stk-btn').onclick = async () => {
-          if (!confirm('¿Eliminar sticker [' + row.dataset.name + ']?')) return;
+          if (!confirm('¿Eliminar sticker [' + name + ']?')) return;
           try {
-            await api('/api/admin/sticker/delete', { name: row.dataset.name });
+            await api('/api/admin/sticker/delete', { name });
             await loadPanel();
           } catch (err) { alert(err.message); }
         };
       });
+
+      updateCounters();
     }
+
+    document.getElementById('select-all-emotes').onchange = (ev) => {
+      const filtered = getFilteredEmotes();
+      for (const e of filtered) {
+        if (ev.target.checked) selectedEmotes.add(e.id);
+        else selectedEmotes.delete(e.id);
+      }
+      renderPanel();
+    };
+
+    document.getElementById('select-all-stickers').onchange = (ev) => {
+      for (const s of catalog.stickers) {
+        if (ev.target.checked) selectedStickers.add(s.name);
+        else selectedStickers.delete(s.name);
+      }
+      renderPanel();
+    };
+
+    document.getElementById('bulk-move-btn').onclick = async () => {
+      const ids = Array.from(selectedEmotes);
+      const pack = document.getElementById('bulk-pack').value.trim();
+      if (ids.length === 0) return alert('Selecciona al menos un emote.');
+      if (!pack) return alert('Escribe el nombre del pack destino.');
+      try {
+        await api('/api/admin/emotes/bulk-move', { ids, pack });
+        await loadPanel();
+      } catch (err) { alert(err.message); }
+    };
+
+    document.getElementById('bulk-del-emotes-btn').onclick = async () => {
+      const ids = Array.from(selectedEmotes);
+      if (ids.length === 0) return alert('Selecciona al menos un emote.');
+      if (!confirm('¿Eliminar ' + ids.length + ' emote(s) permanentemente?')) return;
+      try {
+        await api('/api/admin/emotes/bulk-delete', { ids });
+        await loadPanel();
+      } catch (err) { alert(err.message); }
+    };
+
+    document.getElementById('bulk-del-stickers-btn').onclick = async () => {
+      const names = Array.from(selectedStickers);
+      if (names.length === 0) return alert('Selecciona al menos un sticker.');
+      if (!confirm('¿Eliminar ' + names.length + ' sticker(s)?')) return;
+      try {
+        await api('/api/admin/stickers/bulk-delete', { names });
+        await loadPanel();
+      } catch (err) { alert(err.message); }
+    };
+
+    // Multi-file drag & drop upload
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('file-input');
+    dropzone.onclick = () => fileInput.click();
+    dropzone.ondragover = (e) => { e.preventDefault(); dropzone.classList.add('drag'); };
+    dropzone.ondragleave = () => dropzone.classList.remove('drag');
+    dropzone.ondrop = (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('drag');
+      if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files);
+    };
+    fileInput.onchange = () => {
+      if (fileInput.files?.length) uploadFiles(fileInput.files);
+      fileInput.value = '';
+    };
+
+    function fileToDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function uploadFiles(fileList) {
+      const pack = (document.getElementById('upload-pack').value || 'yocapi_pr').trim();
+      const statusEl = document.getElementById('upload-status');
+      const files = Array.from(fileList);
+      let okCount = 0;
+      const errors = [];
+
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        statusEl.textContent = 'Subiendo ' + (i + 1) + ' de ' + files.length + ' (' + f.name + ')...';
+        let baseName = f.name.replace(/\\.[^.]+$/, '').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 32);
+        if (baseName.length < 2) baseName = 'emote_' + (i + 1);
+        try {
+          const dataUrl = await fileToDataUrl(f);
+          await api('/api/admin/emote/upload', { name: baseName, pack, dataUrl });
+          okCount++;
+        } catch (err) {
+          errors.push(f.name + ': ' + err.message);
+        }
+      }
+
+      statusEl.textContent = 'Subidos ' + okCount + '/' + files.length + (errors.length ? ' • Errores: ' + errors.join(' | ') : ' ✅');
+      await loadPanel();
+    }
+
+    document.getElementById('export-btn').onclick = async () => {
+      try {
+        const data = await api('/api/admin/export', {});
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'yocaemotes-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch (err) { alert(err.message); }
+    };
 
     async function tryLogin(pwd) {
       password = pwd;
@@ -608,6 +811,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
         sessionStorage.setItem('yoca_admin_pwd', password);
         document.getElementById('login-box').style.display = 'none';
         document.getElementById('panel').style.display = 'block';
+        document.getElementById('export-btn').style.display = 'inline-block';
         await loadPanel();
       } catch (err) {
         document.getElementById('login-err').textContent = err.message;
@@ -616,6 +820,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
 
     document.getElementById('login-btn').onclick = () => tryLogin(document.getElementById('pwd').value);
     document.getElementById('filter').addEventListener('input', renderPanel);
+    document.getElementById('pack-filter').addEventListener('change', renderPanel);
     if (password) tryLogin(password);
   </script>
 </body>
@@ -655,10 +860,45 @@ export async function handleHttpRequest(req, res, client) {
     if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
 
     try {
-      const body = await readJsonBody(req);
+      const maxBytes = path === '/api/admin/emote/upload' ? 600 * 1024 : 64 * 1024;
+      const body = await readJsonBody(req, maxBytes);
 
       if (path === '/api/admin/ping') {
         return sendJson(res, 200, { ok: true });
+      }
+
+      if (path === '/api/admin/export') {
+        return sendJson(res, 200, { exportedAt: new Date().toISOString(), ...getCatalogData() });
+      }
+
+      if (path === '/api/admin/emote/upload') {
+        const name = String(body.name || '').trim();
+        const pack = String(body.pack || 'yocapi_pr').trim().toLowerCase();
+        const dataUrl = String(body.dataUrl || '');
+        if (!NAME_REGEX.test(name) || !NAME_REGEX.test(pack)) {
+          return sendJson(res, 400, { error: 'Nombre y pack deben tener 2-32 caracteres (letras, números y _).' });
+        }
+        const match = dataUrl.match(/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/);
+        if (!match) {
+          return sendJson(res, 400, { error: 'Formato de imagen inválido (usa PNG, JPG, WEBP o GIF).' });
+        }
+        const buffer = Buffer.from(match[1], 'base64');
+        if (buffer.length > 262144) {
+          return sendJson(res, 400, { error: 'La imagen supera el límite de 256 KB de Discord.' });
+        }
+        if (!client?.application) {
+          return sendJson(res, 503, { error: 'El bot aún no está conectado a Discord.' });
+        }
+        const created = await client.application.emojis.create({ attachment: buffer, name });
+        addEmote({
+          emojiId: created.id,
+          name: created.name,
+          animated: Boolean(created.animated),
+          pack,
+          uploadedBy: process.env.BOT_OWNER_ID?.trim() || client.user?.id || 'admin_web',
+          originGuildId: null,
+        });
+        return sendJson(res, 200, { ok: true, id: created.id, name: created.name });
       }
 
       if (path === '/api/admin/emote/update') {
@@ -679,6 +919,32 @@ export async function handleHttpRequest(req, res, client) {
         return sendJson(res, 200, { ok: true });
       }
 
+      if (path === '/api/admin/emotes/bulk-move') {
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+        const pack = String(body.pack || '').trim().toLowerCase();
+        if (!NAME_REGEX.test(pack)) {
+          return sendJson(res, 400, { error: 'El pack debe tener 2-32 caracteres (letras, números y _).' });
+        }
+        for (const id of ids) {
+          const existing = getEmoteById(id);
+          if (existing && !existing.is_shared_guild_emoji) {
+            updateEmote(id, { pack });
+          }
+        }
+        return sendJson(res, 200, { ok: true, count: ids.length });
+      }
+
+      if (path === '/api/admin/emotes/bulk-delete') {
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+        for (const id of ids) {
+          if (client?.application) {
+            await client.application.emojis.delete(id).catch(() => {});
+          }
+          removeEmoteById(id);
+        }
+        return sendJson(res, 200, { ok: true, count: ids.length });
+      }
+
       if (path === '/api/admin/emote/delete') {
         const id = String(body.id || '').trim();
         if (client?.application) {
@@ -692,6 +958,14 @@ export async function handleHttpRequest(req, res, client) {
         const name = String(body.name || '').trim();
         removeSticker(name);
         return sendJson(res, 200, { ok: true });
+      }
+
+      if (path === '/api/admin/stickers/bulk-delete') {
+        const names = Array.isArray(body.names) ? body.names.map(String) : [];
+        for (const name of names) {
+          removeSticker(name);
+        }
+        return sendJson(res, 200, { ok: true, count: names.length });
       }
     } catch (err) {
       return sendJson(res, 400, { error: err?.message ?? 'Error procesando solicitud.' });
