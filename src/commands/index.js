@@ -15,6 +15,7 @@ import {
   getAllStickers,
   getAvailableEmotesForGuild,
   getEmoteByName,
+  getSticker,
   getUserAliases,
   incrementEmoteUsage,
   listPacks,
@@ -26,6 +27,7 @@ import {
   buildEmoteListPayload,
   buildReactMenuPayload,
   buildStickerListPayload,
+  canManageAsset,
   extractImageUrlFromMessage,
   hasManageExpressions,
   saveStickerFromUrl,
@@ -155,6 +157,13 @@ export async function handleContextMenu(interaction) {
     if (added.length === 0 && target.stickers?.size > 0) {
       const stk = target.stickers.first();
       const safeName = (stk.name || 'sticker').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 32) || 'sticker';
+      const existing = getSticker(safeName);
+      if (existing && !canManageAsset(interaction, existing.guild_id, existing.uploaded_by)) {
+        await interaction.editReply(
+          `❌ Ya existe un sticker llamado \`[${safeName}]\` creado en otro servidor o por otro usuario.`,
+        );
+        return;
+      }
       addSticker({
         name: safeName,
         url: stk.url,
