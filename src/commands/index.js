@@ -57,12 +57,15 @@ const emoteCommand = new SlashCommandBuilder()
   .addSubcommand((sub) =>
     sub
       .setName('subir')
-      .setDescription('Sube una imagen o GIF como emote del bot y lo vincula a este servidor')
-      .addAttachmentOption((opt) =>
-        opt.setName('imagen').setDescription('Imagen PNG, JPG, WEBP o GIF (máx. 256 KB)').setRequired(true),
-      )
+      .setDescription('Sube una imagen o GIF (adjunto o URL) como emote del bot')
       .addStringOption((opt) =>
         opt.setName('nombre').setDescription('Alias sin dos puntos (ej: ArsSlam)').setRequired(true),
+      )
+      .addAttachmentOption((opt) =>
+        opt.setName('imagen').setDescription('Imagen PNG, JPG, WEBP o GIF (máx. 256 KB)').setRequired(false),
+      )
+      .addStringOption((opt) =>
+        opt.setName('url').setDescription('Enlace directo a la imagen (si no adjuntas archivo)').setRequired(false),
       )
       .addStringOption((opt) =>
         opt.setName('pack').setDescription('Nombre del pack (por defecto: yocapi_pr)').setRequired(false),
@@ -193,12 +196,15 @@ const stickerCommand = new SlashCommandBuilder()
   .addSubcommand((sub) =>
     sub
       .setName('subir')
-      .setDescription('Sube una imagen o GIF como sticker (puede pesar más de 256 KB)')
-      .addAttachmentOption((opt) =>
-        opt.setName('imagen').setDescription('Imagen o GIF del sticker').setRequired(true),
-      )
+      .setDescription('Sube una imagen o GIF (adjunto o URL) como sticker sin límite de 256 KB')
       .addStringOption((opt) =>
         opt.setName('nombre').setDescription('Nombre del sticker (se usará como [nombre])').setRequired(true),
+      )
+      .addAttachmentOption((opt) =>
+        opt.setName('imagen').setDescription('Imagen o GIF del sticker').setRequired(false),
+      )
+      .addStringOption((opt) =>
+        opt.setName('url').setDescription('Enlace directo a la imagen/GIF (si no adjuntas archivo)').setRequired(false),
       ),
   )
   .addSubcommand((sub) =>
@@ -446,7 +452,25 @@ export async function handleContextMenu(interaction) {
     }
 
     if (added.length === 0 && errors.length === 0) {
-      await interaction.editReply('No encontré emojis personalizados ni stickers en ese mensaje para guardar.');
+      const imgUrl = extractImageUrlFromMessage(target);
+      if (imgUrl) {
+        const emoteBtn = new ButtonBuilder()
+          .setCustomId(`save_msg_as:emote:${target.channelId}:${target.id}`)
+          .setLabel('Guardar como Emote')
+          .setStyle(ButtonStyle.Primary);
+        const stickerBtn = new ButtonBuilder()
+          .setCustomId(`save_msg_as:sticker:${target.channelId}:${target.id}`)
+          .setLabel('Guardar como Sticker')
+          .setStyle(ButtonStyle.Success);
+
+        await interaction.editReply({
+          content: 'Encontré una imagen en ese mensaje. ¿Cómo quieres guardarla en **YocaEmotes**?',
+          components: [new ActionRowBuilder().addComponents(emoteBtn, stickerBtn)],
+        });
+        return;
+      }
+
+      await interaction.editReply('No encontré emojis personalizados, stickers ni imágenes en ese mensaje.');
       return;
     }
 
@@ -715,6 +739,25 @@ export async function handleButton(interaction) {
     return;
   }
 
+  if (interaction.customId.startsWith('save_msg_as:')) {
+    const [, kind, channelId, messageId] = interaction.customId.split(':');
+    const modal = new ModalBuilder()
+      .setCustomId(`save_msg_modal:${kind}:${channelId}:${messageId}`)
+      .setTitle(kind === 'emote' ? 'Guardar como Emote' : 'Guardar como Sticker');
+
+    const nameInput = new TextInputBuilder()
+      .setCustomId('asset_name')
+      .setLabel('Nombre (2-32 caracteres, sin espacios)')
+      .setPlaceholder('ej: yoca_feliz')
+      .setStyle(TextInputStyle.Short)
+      .setMaxLength(32)
+      .setRequired(true);
+
+    modal.addComponents(new ActionRowBuilder().addComponents(nameInput));
+    await interaction.showModal(modal);
+    return;
+  }
+
   if (!interaction.customId.startsWith('react_modal_btn:')) return;
   const [, channelId, messageId] = interaction.customId.split(':');
 
@@ -760,6 +803,119 @@ export async function handleModalSubmit(interaction) {
     } catch (err) {
       await interaction.editReply(`❌ No se pudo reaccionar: ${err?.message ?? 'verifica permisos.'}`);
     }
+    return;
+  }
+
+  if (interaction.customId.startsWith('save_msg_modal:')) {
+    const [, kind, channelId, messageId] = interaction.customId.split(':');
+    const rawName = interaction.fields.getTextInputValue('asset_name').trim();
+
+    if (!NAME_REGEX.test(rawName)) {
+      await interaction.reply({
+        content: 'El nombre debe tener entre 2 y 32 caracteres (solo letras, números y `_`).',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    try {
+      const channel = await interaction.guild.channels.fetch(channelId);
+      const targetMsg = await channel.messages.fetch(messageId);
+      const imgUrl = extractImageUrlFromMessage(targetMsg);
+
+      if (!imgUrl) {
+        await interaction.editReply('❌ Ya no encontré ninguna imagen en ese mensaje.');
+        return;
+      }
+
+      if (kind === 'emote') {
+        const created = await interaction.client.application.emojis.create({
+          attachment: imgUrl,
+          name: rawName,
+        });
+        addEmote({
+          emojiId: created.id,
+          name: created.name,
+          animated: Boolean(created.animated),
+          pack: 'yocapi_pr',
+          uploadedBy: interaction.user.id,
+          originGuildId: interaction.guildId,
+        });
+        await interaction.editReply(
+          `✅ Emote ${created.toString()} guardado como \`:${created.name}:\` (sin descargar nada).`,
+        );
+      } else {
+        await saveStickerFromUrl(interaction, { name: rawName, sourceUrl: imgUrl, ephemeralSuccess: true });
+      }
+    } catch (err) {
+      await interaction.editReply(
+        `❌ No se pudo guardar: ${err?.message ?? 'verifica que la imagen sea válida (y < 256 KB si es emote).'}`,
+      );
+    }
+  }
+}
+
+function extractImageUrlFromMessage(message) {
+  const att = message.attachments?.find((a) => a.contentType?.startsWith('image/'));
+  if (att?.url) return att.url;
+  for (const emb of message.embeds || []) {
+    if (emb.image?.url) return emb.image.url;
+    if (emb.thumbnail?.url) return emb.thumbnail.url;
+  }
+  return null;
+}
+
+async function saveStickerFromUrl(interaction, { name, sourceUrl, ephemeralSuccess = false }) {
+  const guildCfg = getGuildConfig(interaction.guildId);
+  let storageMsg = null;
+
+  if (guildCfg.sticker_channel_id) {
+    const storageChannel = await interaction.guild.channels.fetch(guildCfg.sticker_channel_id).catch(() => null);
+    if (storageChannel?.isTextBased()) {
+      storageMsg = await storageChannel
+        .send({ content: `Sticker \`[${name}]\` subido por <@${interaction.user.id}>`, files: [sourceUrl] })
+        .catch(() => null);
+    }
+  }
+
+  if (storageMsg) {
+    const storedAttachment = storageMsg.attachments.first();
+    addSticker({
+      name,
+      url: storedAttachment?.url ?? sourceUrl,
+      sourceChannelId: storageMsg.channelId,
+      sourceMessageId: storageMsg.id,
+      uploadedBy: interaction.user.id,
+      guildId: interaction.guildId,
+    });
+    await interaction.editReply(`✅ Sticker guardado como \`[${name}]\` en el canal privado de stickers.`);
+    return;
+  }
+
+  const sentReply = ephemeralSuccess
+    ? await interaction.channel.send({
+        content: `✅ Sticker guardado como \`[${name}]\` por <@${interaction.user.id}>.`,
+        files: [sourceUrl],
+      })
+    : await interaction.editReply({
+        content: `✅ Sticker guardado como \`[${name}]\` (sin usar slots del servidor).`,
+        files: [sourceUrl],
+      });
+
+  const storedAttachment = sentReply.attachments.first();
+  addSticker({
+    name,
+    url: storedAttachment?.url ?? sourceUrl,
+    sourceChannelId: sentReply.channelId,
+    sourceMessageId: sentReply.id,
+    uploadedBy: interaction.user.id,
+    guildId: interaction.guildId,
+  });
+
+  if (ephemeralSuccess) {
+    await interaction.editReply(`✅ Sticker guardado como \`[${name}]\`.`);
   }
 }
 
@@ -977,7 +1133,8 @@ export async function handleCommand(interaction) {
         return;
       }
 
-      const attachment = interaction.options.getAttachment('imagen', true);
+      const attachment = interaction.options.getAttachment('imagen');
+      const urlOpt = interaction.options.getString('url')?.trim();
       const name = interaction.options.getString('nombre', true).trim();
 
       if (!NAME_REGEX.test(name)) {
@@ -988,7 +1145,15 @@ export async function handleCommand(interaction) {
         return;
       }
 
-      if (!attachment.contentType?.startsWith('image/')) {
+      if (!attachment && !urlOpt) {
+        await interaction.reply({
+          content: 'Debes adjuntar una `imagen` o pegar un enlace en `url`.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      if (attachment && !attachment.contentType?.startsWith('image/')) {
         await interaction.reply({
           content: 'El archivo debe ser una imagen o GIF.',
           flags: MessageFlags.Ephemeral,
@@ -996,45 +1161,16 @@ export async function handleCommand(interaction) {
         return;
       }
 
+      if (urlOpt && !/^https?:\/\/\S+$/i.test(urlOpt)) {
+        await interaction.reply({
+          content: 'La URL debe empezar por `http://` o `https://`.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
       await interaction.deferReply();
-      const guildCfg = getGuildConfig(interaction.guildId);
-      let storageMsg = null;
-
-      if (guildCfg.sticker_channel_id) {
-        const storageChannel = await interaction.guild.channels.fetch(guildCfg.sticker_channel_id).catch(() => null);
-        if (storageChannel?.isTextBased()) {
-          storageMsg = await storageChannel
-            .send({ content: `Sticker \`[${name}]\` subido por <@${interaction.user.id}>`, files: [attachment.url] })
-            .catch(() => null);
-        }
-      }
-
-      if (storageMsg) {
-        const storedAttachment = storageMsg.attachments.first();
-        addSticker({
-          name,
-          url: storedAttachment?.url ?? attachment.url,
-          sourceChannelId: storageMsg.channelId,
-          sourceMessageId: storageMsg.id,
-          uploadedBy: interaction.user.id,
-          guildId: interaction.guildId,
-        });
-        await interaction.editReply(`✅ Sticker guardado como \`[${name}]\` en el canal privado de stickers.`);
-      } else {
-        const sentReply = await interaction.editReply({
-          content: `✅ Sticker guardado como \`[${name}]\` (sin usar slots del servidor).`,
-          files: [attachment.url],
-        });
-        const storedAttachment = sentReply.attachments.first();
-        addSticker({
-          name,
-          url: storedAttachment?.url ?? attachment.url,
-          sourceChannelId: sentReply.channelId,
-          sourceMessageId: sentReply.id,
-          uploadedBy: interaction.user.id,
-          guildId: interaction.guildId,
-        });
-      }
+      await saveStickerFromUrl(interaction, { name, sourceUrl: attachment?.url ?? urlOpt });
       return;
     }
 
@@ -1292,7 +1428,8 @@ export async function handleCommand(interaction) {
     }
 
     if (sub === 'subir') {
-      const attachment = interaction.options.getAttachment('imagen', true);
+      const attachment = interaction.options.getAttachment('imagen');
+      const urlOpt = interaction.options.getString('url')?.trim();
       const rawName = interaction.options.getString('nombre', true).trim();
       const pack = (interaction.options.getString('pack') ?? 'yocapi_pr').trim().toLowerCase();
 
@@ -1304,9 +1441,25 @@ export async function handleCommand(interaction) {
         return;
       }
 
-      if (!attachment.contentType?.startsWith('image/')) {
+      if (!attachment && !urlOpt) {
+        await interaction.reply({
+          content: 'Debes adjuntar una `imagen` o pegar un enlace en `url`.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      if (attachment && !attachment.contentType?.startsWith('image/')) {
         await interaction.reply({
           content: 'El archivo adjunto debe ser una imagen (PNG, JPG, WEBP o GIF).',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      if (urlOpt && !/^https?:\/\/\S+$/i.test(urlOpt)) {
+        await interaction.reply({
+          content: 'La URL debe empezar por `http://` o `https://`.',
           flags: MessageFlags.Ephemeral,
         });
         return;
@@ -1316,7 +1469,7 @@ export async function handleCommand(interaction) {
 
       try {
         const created = await interaction.client.application.emojis.create({
-          attachment: attachment.url,
+          attachment: attachment?.url ?? urlOpt,
           name: rawName,
         });
 
