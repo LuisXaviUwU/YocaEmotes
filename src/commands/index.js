@@ -485,12 +485,8 @@ export async function handleContextMenu(interaction) {
 function buildReactMenuPayload(guildId, userId, channelId, messageId, page = 1) {
   const available = getAvailableEmotesForGuild(guildId, userId);
   const allEntries = Array.from(available.entries())
-    .filter(([, emote]) => emote.source_guild_id !== guildId)
-    .sort(([, a], [, b]) => {
-      const sharedDiff = Number(Boolean(a.is_shared_guild_emoji)) - Number(Boolean(b.is_shared_guild_emoji));
-      if (sharedDiff !== 0) return sharedDiff;
-      return (b.usage_count || 0) - (a.usage_count || 0);
-    });
+    .filter(([, emote]) => !emote.is_shared_guild_emoji)
+    .sort(([, a], [, b]) => (b.usage_count || 0) - (a.usage_count || 0));
 
   if (allEntries.length === 0) {
     return {
@@ -546,7 +542,9 @@ function buildReactMenuPayload(guildId, userId, channelId, messageId, page = 1) 
 
 function buildEmoteListPayload(guildId, userId, packFilter = 'all', page = 1) {
   const availableMap = getAvailableEmotesForGuild(guildId, userId);
-  let items = Array.from(availableMap.entries()).map(([alias, emote]) => ({ alias, emote }));
+  let items = Array.from(availableMap.entries())
+    .filter(([, emote]) => !emote.is_shared_guild_emoji)
+    .map(([alias, emote]) => ({ alias, emote }));
   const normalizedPack = (packFilter || 'all').toLowerCase();
 
   if (normalizedPack !== 'all') {
