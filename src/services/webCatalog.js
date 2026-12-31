@@ -10,10 +10,23 @@ import {
   removeSticker,
   updateEmote,
 } from '../db.js';
+import { resolveStickerUrl } from '../handlers/messageHandler.js';
 
 const NAME_REGEX = /^[a-zA-Z0-9_]{2,32}$/;
 
-function getCatalogData() {
+function isDiscordCdnUrlExpired(url) {
+  try {
+    const parsed = new URL(url);
+    const ex = parsed.searchParams.get('ex');
+    if (!ex) return false;
+    const expiresMs = parseInt(ex, 16) * 1000;
+    return Number.isFinite(expiresMs) && Date.now() > expiresMs - 5 * 60 * 1000;
+  } catch {
+    return false;
+  }
+}
+
+async function getCatalogData(client) {
   const emotes = getAllEmotes(null).map((e) => ({
     id: e.emoji_id,
     name: e.name,
@@ -25,12 +38,21 @@ function getCatalogData() {
     largeUrl: getEmojiCdnUrl(e, 256),
   }));
 
-  const stickers = getAllStickers().map((s) => ({
-    name: s.name,
-    url: s.url,
-    usage: s.usage_count || 0,
-    createdAt: s.created_at || 0,
-  }));
+  const rawStickers = getAllStickers();
+  const stickers = await Promise.all(
+    rawStickers.map(async (s) => {
+      let url = s.url;
+      if (client && isDiscordCdnUrlExpired(url)) {
+        url = await resolveStickerUrl(client, s);
+      }
+      return {
+        name: s.name,
+        url,
+        usage: s.usage_count || 0,
+        createdAt: s.created_at || 0,
+      };
+    }),
+  );
 
   const packs = listPacks();
   return { emotes, stickers, packs };
@@ -840,7 +862,7 @@ export async function handleHttpRequest(req, res, client) {
   }
 
   if (path === '/api/catalog') {
-    return sendJson(res, 200, getCatalogData());
+    return sendJson(res, 200, await getCatalogData(client));
   }
 
   if (path === '/') {
@@ -868,7 +890,7 @@ export async function handleHttpRequest(req, res, client) {
       }
 
       if (path === '/api/admin/export') {
-        return sendJson(res, 200, { exportedAt: new Date().toISOString(), ...getCatalogData() });
+        return sendJson(res, 200, { exportedAt: new Date().toISOString(), ...(await getCatalogData(client)) });
       }
 
       if (path === '/api/admin/emote/upload') {
